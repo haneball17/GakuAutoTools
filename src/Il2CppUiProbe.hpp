@@ -54,6 +54,8 @@ namespace GakuAutoTools
     struct UiSnapshot
     {
         bool runtimeReady{false};
+        uint64_t snapshotSeq{0};
+        uint64_t ticks{0};
         std::string activeScene;
         std::string topScreen;
         int screenWidth{0};
@@ -72,6 +74,8 @@ namespace GakuAutoTools
             j.BeginObject();
             j.KvBool("ok", error.empty() && runtimeReady);
             j.KvBool("runtimeReady", runtimeReady);
+            j.KvUInt("snapshotSeq", snapshotSeq);
+            if (ticks > 0) j.KvUInt("ticks", ticks);
             j.KvString("activeScene", activeScene);
             j.KvString("topScreen", topScreen);
             j.KvInt("screenWidth", screenWidth);
@@ -382,6 +386,7 @@ namespace GakuAutoTools
         UiSnapshot CaptureSnapshot(int clientW, int clientH, const std::string& filterUtf8)
         {
             UiSnapshot snap;
+            snap.snapshotSeq = snapshotSeq_.fetch_add(1, std::memory_order_acq_rel) + 1;
             snap.clientWidth = clientW;
             snap.clientHeight = clientH;
 
@@ -911,6 +916,7 @@ namespace GakuAutoTools
         }
 
         std::atomic<bool> initialized_{false};
+        mutable std::atomic<uint64_t> snapshotSeq_{0};
         bool symbolsResolved_{false};
         Il2CppApi api_{};
 

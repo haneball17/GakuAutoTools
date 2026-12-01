@@ -20,7 +20,7 @@
 
 namespace GakuAutoTools
 {
-    inline constexpr const char* kPluginVersion = "0.1.0";
+    inline constexpr const char* kPluginVersion = "0.2.0-candidate";
 
     struct DesktopUiPanelModel
     {

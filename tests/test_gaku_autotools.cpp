@@ -47,9 +47,12 @@ namespace
         UINT msg{0};
         int x{0};
         int y{0};
+        WPARAM wParam{0};
         POINT spoofedCursor{};
         SHORT keyState{0};
         SHORT asyncKeyState{0};
+        HWND spoofedForeground{nullptr};
+        HWND spoofedWindowAtPoint{nullptr};
     };
 
     struct MockHostState
@@ -62,6 +65,11 @@ namespace
         void* detourGetCursorPos{nullptr};
         void* detourGetKeyState{nullptr};
         void* detourGetAsyncKeyState{nullptr};
+        void* detourGetMessagePos{nullptr};
+        void* detourGetForegroundWindow{nullptr};
+        void* detourGetActiveWindow{nullptr};
+        void* detourGetFocus{nullptr};
+        void* detourWindowFromPoint{nullptr};
         void* detourShowWindow{nullptr};
         void* detourSetWindowPos{nullptr};
         void* detourSetForegroundWindow{nullptr};
@@ -125,6 +133,11 @@ namespace
 
     SHORT WINAPI MockOrigGetKeyState(int) { return 0; }
     SHORT WINAPI MockOrigGetAsyncKeyState(int) { return 0; }
+    DWORD WINAPI MockOrigGetMessagePos() { return MAKELONG(999, 888); }
+    HWND WINAPI MockOrigGetForegroundWindow() { return nullptr; }
+    HWND WINAPI MockOrigGetActiveWindow() { return nullptr; }
+    HWND WINAPI MockOrigGetFocus() { return nullptr; }
+    HWND WINAPI MockOrigWindowFromPoint(POINT) { return nullptr; }
     BOOL WINAPI MockOrigShowWindow(HWND, int cmd)
     {
         ++g_mock.origShowWindowCalls;
@@ -172,6 +185,31 @@ namespace
         {
             g_mock.detourGetAsyncKeyState = detour;
             orig = reinterpret_cast<void*>(&MockOrigGetAsyncKeyState);
+        }
+        else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "GetMessagePos")))
+        {
+            g_mock.detourGetMessagePos = detour;
+            orig = reinterpret_cast<void*>(&MockOrigGetMessagePos);
+        }
+        else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "GetForegroundWindow")))
+        {
+            g_mock.detourGetForegroundWindow = detour;
+            orig = reinterpret_cast<void*>(&MockOrigGetForegroundWindow);
+        }
+        else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "GetActiveWindow")))
+        {
+            g_mock.detourGetActiveWindow = detour;
+            orig = reinterpret_cast<void*>(&MockOrigGetActiveWindow);
+        }
+        else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "GetFocus")))
+        {
+            g_mock.detourGetFocus = detour;
+            orig = reinterpret_cast<void*>(&MockOrigGetFocus);
+        }
+        else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "WindowFromPoint")))
+        {
+            g_mock.detourWindowFromPoint = detour;
+            orig = reinterpret_cast<void*>(&MockOrigWindowFromPoint);
         }
         else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "ShowWindow")))
         {
@@ -302,10 +340,12 @@ namespace
 
     LRESULT CALLBACK UnityTestWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     {
-        if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP)
+        if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
+            msg == WM_CHAR || msg == WM_KEYDOWN || msg == WM_KEYUP)
         {
             RecordedMsg rec{};
             rec.msg = msg;
+            rec.wParam = wParam;
             rec.x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
             rec.y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
 
@@ -323,6 +363,16 @@ namespace
             {
                 auto fn = reinterpret_cast<SHORT(WINAPI*)(int)>(g_mock.detourGetAsyncKeyState);
                 rec.asyncKeyState = fn(VK_LBUTTON);
+            }
+            if (g_mock.detourGetForegroundWindow)
+            {
+                auto fn = reinterpret_cast<HWND(WINAPI*)()>(g_mock.detourGetForegroundWindow);
+                rec.spoofedForeground = fn();
+            }
+            if (g_mock.detourWindowFromPoint)
+            {
+                auto fn = reinterpret_cast<HWND(WINAPI*)(POINT)>(g_mock.detourWindowFromPoint);
+                rec.spoofedWindowAtPoint = fn(rec.spoofedCursor);
             }
             std::lock_guard<std::mutex> lock(g_mock.msgMutex);
             g_mock.messages.push_back(rec);
@@ -723,7 +773,7 @@ int main()
     assert(queryFn(GAKU_ABI_VERSION, 8u, &desc) == GAKU_E_SIZE);
     assert(queryFn(GAKU_ABI_VERSION, sizeof(desc), &desc) == GAKU_OK);
     assert(std::strcmp(desc.id, "gaku.autotools") == 0);
-    assert(desc.version && std::strcmp(desc.version, "0.1.0") == 0);
+    assert(desc.version && std::strcmp(desc.version, "0.2.0-candidate") == 0);
     assert(desc.activate != nullptr && desc.onTick != nullptr && desc.shutdown != nullptr);
     std::printf("[PASS] GakuPlugin_Query ABI v1 validation\n");
 
@@ -817,7 +867,7 @@ int main()
     // IMPORTANT: Neither Activate() nor OnRuntimeReady() may acquire Present hook eagerly!
     {
         std::lock_guard<std::mutex> lock(g_mock.hookMutex);
-        assert(g_mock.hooks.size() == 9); // 3 VirtualInput + 6 WindowGuard (zero Present hook)
+        assert(g_mock.hooks.size() == 14); // 8 VirtualInput + 6 WindowGuard (zero Present hook)
     }
 
     // 1. Auth guard check
@@ -832,11 +882,15 @@ int main()
 
     auto status = HttpCall(testPort, "GET", "/status", "", "secret-test-token");
     assert(status.statusCode == 200);
-    assert(status.body.find("\"toolCount\":9") != std::string::npos);
+    assert(status.body.find("\"toolCount\":12") != std::string::npos);
+    assert(status.body.find("\"textInputReady\":true") != std::string::npos);
+    assert(status.body.find("\"virtualInputReady\":true") != std::string::npos);
+    assert(status.body.find("\"pid\":") != std::string::npos);
+    assert(status.body.find("\"processStartTime\":") != std::string::npos);
     assert(status.body.find("\"hookInstalled\":false") != std::string::npos);
     std::printf("[PASS] HTTP /health, /status, auth & zero eager Present hook\n");
 
-    // 3. GET /tools lists the 7 base.* tools
+    // 3. GET /tools lists all 12 base.* tools
     auto tools0 = HttpCall(testPort, "GET", "/tools", "", "secret-test-token");
     assert(tools0.statusCode == 200);
     assert(tools0.body.find("\"base.status\"") != std::string::npos);
@@ -846,6 +900,9 @@ int main()
     assert(tools0.body.find("\"base.set_input_guard\"") != std::string::npos);
     assert(tools0.body.find("\"base.fit_window\"") != std::string::npos);
     assert(tools0.body.find("\"base.resize_window\"") != std::string::npos);
+    assert(tools0.body.find("\"base.input_text\"") != std::string::npos);
+    assert(tools0.body.find("\"base.input_backspace\"") != std::string::npos);
+    assert(tools0.body.find("\"base.graceful_exit\"") != std::string::npos);
     assert(tools0.body.find("\"executionThread\":\"main\"") != std::string::npos);
 
     // 4. Register dynamic plugin tools + test POST /call (main-thread + >16KB retry + base.tap)
@@ -949,6 +1006,8 @@ int main()
             {
                 sawDown = true;
                 assert(m.spoofedCursor.x == expectedScreen.x && m.spoofedCursor.y == expectedScreen.y);
+                assert(m.spoofedForeground == g_mock.unityHwnd.load());
+                assert(m.spoofedWindowAtPoint == g_mock.unityHwnd.load());
                 assert((m.keyState & 0x8000) != 0);
                 assert((m.asyncKeyState & 0x8000) != 0);
             }
@@ -956,12 +1015,47 @@ int main()
             {
                 sawUp = true;
                 assert(m.spoofedCursor.x == expectedScreen.x && m.spoofedCursor.y == expectedScreen.y);
+                assert(m.spoofedForeground == g_mock.unityHwnd.load());
+                assert(m.spoofedWindowAtPoint == g_mock.unityHwnd.load());
                 assert(m.keyState == 0);
             }
         }
         assert(sawDown && sawUp);
         g_mock.messages.clear();
     }
+
+    auto textRes = HttpCall(testPort, "POST", "/input/text", R"({"text":"Ab1"})", "secret-test-token");
+    assert(textRes.statusCode == 200);
+    auto bsRes = HttpCall(testPort, "POST", "/input/backspace", R"({"count":2})", "secret-test-token");
+    assert(bsRes.statusCode == 200);
+    Sleep(30);
+    {
+        std::lock_guard<std::mutex> lock(g_mock.msgMutex);
+        std::string typed;
+        int bsChar = 0;
+        int bsDown = 0;
+        for (const auto& m : g_mock.messages)
+        {
+            if (m.msg == WM_CHAR)
+            {
+                if (m.wParam == L'\b')
+                    ++bsChar;
+                else
+                    typed.push_back(static_cast<char>(m.wParam));
+            }
+            if (m.msg == WM_KEYDOWN && m.wParam == VK_BACK) ++bsDown;
+        }
+        assert(typed == "Ab1");
+        assert(bsDown == 2 && bsChar == 2);
+        g_mock.messages.clear();
+    }
+
+    auto badExit = HttpCall(testPort, "POST", "/lifecycle/exit", R"({"pid":99999999})", "secret-test-token");
+    assert(badExit.statusCode == 409);
+    auto dryExit = HttpCall(testPort, "POST", "/lifecycle/exit",
+        R"({"installDir":"C:\\mock","dryRun":true})", "secret-test-token");
+    assert(dryExit.statusCode == 200);
+    assert(dryExit.body.find("\"ok\":true") != std::string::npos);
 
     auto swipeRes = HttpCall(testPort, "POST", "/input/swipe",
         R"({"x1":100,"y1":500,"x2":100,"y2":200,"durationMs":80,"holdMs":80,"fps":60})", "secret-test-token");
@@ -1008,10 +1102,10 @@ int main()
     assert(frameAlias.headers.find("X-Frame-Source: screenshotmanager") != std::string::npos);
     assert(frameAlias.body == frameRaw.body);
 
-    // Still NO Present hook acquired while frame provider is active (3 VirtualInput + 6 WindowGuard)
+    // Still NO Present hook acquired while frame provider is active (8 VirtualInput + 6 WindowGuard)
     {
         std::lock_guard<std::mutex> lock(g_mock.hookMutex);
-        assert(g_mock.hooks.size() == 9);
+        assert(g_mock.hooks.size() == 14);
     }
 
     // 7. Unregister frame provider -> lazy self-owned Present hook acquired on /frame.raw
@@ -1021,8 +1115,8 @@ int main()
     assert(frameFallback.statusCode == 503);
     {
         std::lock_guard<std::mutex> lock(g_mock.hookMutex);
-        // Lazy Present hook was acquired (3 VirtualInput + 6 WindowGuard + 1 Present)
-        assert(g_mock.hooks.size() == 10);
+        // Lazy Present hook was acquired (8 VirtualInput + 6 WindowGuard + 1 Present)
+        assert(g_mock.hooks.size() == 15);
     }
     auto statusAfter = HttpCall(testPort, "GET", "/status", "", "secret-test-token");
     assert(statusAfter.statusCode == 200);
