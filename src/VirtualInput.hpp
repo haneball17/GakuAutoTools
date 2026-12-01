@@ -66,11 +66,9 @@ namespace GakuAutoTools
             void* pGetAsyncKeyState = reinterpret_cast<void*>(GetProcAddress(user32, "GetAsyncKeyState"));
             void* pGetMessagePos = reinterpret_cast<void*>(GetProcAddress(user32, "GetMessagePos"));
             void* pGetForegroundWindow = reinterpret_cast<void*>(GetProcAddress(user32, "GetForegroundWindow"));
-            void* pGetActiveWindow = reinterpret_cast<void*>(GetProcAddress(user32, "GetActiveWindow"));
-            void* pGetFocus = reinterpret_cast<void*>(GetProcAddress(user32, "GetFocus"));
             void* pWindowFromPoint = reinterpret_cast<void*>(GetProcAddress(user32, "WindowFromPoint"));
             if (!pGetCursorPos || !pGetKeyState || !pGetAsyncKeyState ||
-                !pGetMessagePos || !pGetForegroundWindow || !pGetActiveWindow || !pGetFocus || !pWindowFromPoint)
+                !pGetMessagePos || !pGetForegroundWindow || !pWindowFromPoint)
             {
                 outError = "Failed to resolve user32 input APIs";
                 return false;
@@ -78,29 +76,24 @@ namespace GakuAutoTools
 
             s_instance_.store(this, std::memory_order_release);
 
-            const GakuHookRequest requests[8] = {
+            const GakuHookRequest requests[6] = {
                 {pGetCursorPos, reinterpret_cast<void*>(&DetourGetCursorPos), reinterpret_cast<void**>(&s_origGetCursorPos_)},
                 {pGetKeyState, reinterpret_cast<void*>(&DetourGetKeyState), reinterpret_cast<void**>(&s_origGetKeyState_)},
                 {pGetAsyncKeyState, reinterpret_cast<void*>(&DetourGetAsyncKeyState), reinterpret_cast<void**>(&s_origGetAsyncKeyState_)},
                 {pGetMessagePos, reinterpret_cast<void*>(&DetourGetMessagePos), reinterpret_cast<void**>(&s_origGetMessagePos_)},
                 {pGetForegroundWindow, reinterpret_cast<void*>(&DetourGetForegroundWindow), reinterpret_cast<void**>(&s_origGetForegroundWindow_)},
-                {pGetActiveWindow, reinterpret_cast<void*>(&DetourGetActiveWindow), reinterpret_cast<void**>(&s_origGetActiveWindow_)},
-                {pGetFocus, reinterpret_cast<void*>(&DetourGetFocus), reinterpret_cast<void**>(&s_origGetFocus_)},
                 {pWindowFromPoint, reinterpret_cast<void*>(&DetourWindowFromPoint), reinterpret_cast<void**>(&s_origWindowFromPoint_)},
             };
 
-            const GakuStatus st = hooks_.acquireBatch(hooks_.context, 8, requests);
+            const GakuStatus st = hooks_.acquireBatch(hooks_.context, 6, requests);
             if (st != GAKU_OK || !s_origGetCursorPos_ || !s_origGetKeyState_ || !s_origGetAsyncKeyState_ ||
-                !s_origGetMessagePos_ || !s_origGetForegroundWindow_ || !s_origGetActiveWindow_ ||
-                !s_origGetFocus_ || !s_origWindowFromPoint_)
+                !s_origGetMessagePos_ || !s_origGetForegroundWindow_ || !s_origWindowFromPoint_)
             {
                 s_origGetCursorPos_ = nullptr;
                 s_origGetKeyState_ = nullptr;
                 s_origGetAsyncKeyState_ = nullptr;
                 s_origGetMessagePos_ = nullptr;
                 s_origGetForegroundWindow_ = nullptr;
-                s_origGetActiveWindow_ = nullptr;
-                s_origGetFocus_ = nullptr;
                 s_origWindowFromPoint_ = nullptr;
                 if (s_instance_.load(std::memory_order_acquire) == this)
                     s_instance_.store(nullptr, std::memory_order_release);
@@ -113,8 +106,6 @@ namespace GakuAutoTools
             targetGetAsyncKeyState_ = pGetAsyncKeyState;
             targetGetMessagePos_ = pGetMessagePos;
             targetGetForegroundWindow_ = pGetForegroundWindow;
-            targetGetActiveWindow_ = pGetActiveWindow;
-            targetGetFocus_ = pGetFocus;
             targetWindowFromPoint_ = pWindowFromPoint;
             hooksInstalled_ = true;
             return true;
@@ -128,8 +119,6 @@ namespace GakuAutoTools
             if (hooksInstalled_ && hooks_.release && hooks_.context)
             {
                 if (targetWindowFromPoint_) hooks_.release(hooks_.context, targetWindowFromPoint_);
-                if (targetGetFocus_) hooks_.release(hooks_.context, targetGetFocus_);
-                if (targetGetActiveWindow_) hooks_.release(hooks_.context, targetGetActiveWindow_);
                 if (targetGetForegroundWindow_) hooks_.release(hooks_.context, targetGetForegroundWindow_);
                 if (targetGetMessagePos_) hooks_.release(hooks_.context, targetGetMessagePos_);
                 if (targetGetAsyncKeyState_) hooks_.release(hooks_.context, targetGetAsyncKeyState_);
@@ -142,16 +131,12 @@ namespace GakuAutoTools
             targetGetAsyncKeyState_ = nullptr;
             targetGetMessagePos_ = nullptr;
             targetGetForegroundWindow_ = nullptr;
-            targetGetActiveWindow_ = nullptr;
-            targetGetFocus_ = nullptr;
             targetWindowFromPoint_ = nullptr;
             s_origGetCursorPos_ = nullptr;
             s_origGetKeyState_ = nullptr;
             s_origGetAsyncKeyState_ = nullptr;
             s_origGetMessagePos_ = nullptr;
             s_origGetForegroundWindow_ = nullptr;
-            s_origGetActiveWindow_ = nullptr;
-            s_origGetFocus_ = nullptr;
             s_origWindowFromPoint_ = nullptr;
             if (s_instance_.load(std::memory_order_acquire) == this)
                 s_instance_.store(nullptr, std::memory_order_release);
@@ -621,28 +606,6 @@ namespace GakuAutoTools
             return s_origGetForegroundWindow_ ? s_origGetForegroundWindow_() : ::GetForegroundWindow();
         }
 
-        static HWND WINAPI DetourGetActiveWindow()
-        {
-            VirtualInput* self = s_instance_.load(std::memory_order_acquire);
-            if (self && self->IsUnityThread() && self->spoofActive_.load(std::memory_order_acquire))
-            {
-                if (HWND w = self->spoofWindow_.load(std::memory_order_acquire))
-                    return w;
-            }
-            return s_origGetActiveWindow_ ? s_origGetActiveWindow_() : ::GetActiveWindow();
-        }
-
-        static HWND WINAPI DetourGetFocus()
-        {
-            VirtualInput* self = s_instance_.load(std::memory_order_acquire);
-            if (self && self->IsUnityThread() && self->spoofActive_.load(std::memory_order_acquire))
-            {
-                if (HWND w = self->spoofWindow_.load(std::memory_order_acquire))
-                    return w;
-            }
-            return s_origGetFocus_ ? s_origGetFocus_() : ::GetFocus();
-        }
-
         static HWND WINAPI DetourWindowFromPoint(POINT pt)
         {
             VirtualInput* self = s_instance_.load(std::memory_order_acquire);
@@ -693,8 +656,6 @@ namespace GakuAutoTools
         inline static GetAsyncKeyStateFn s_origGetAsyncKeyState_{nullptr};
         inline static GetMessagePosFn s_origGetMessagePos_{nullptr};
         inline static GetHwndNoArgFn s_origGetForegroundWindow_{nullptr};
-        inline static GetHwndNoArgFn s_origGetActiveWindow_{nullptr};
-        inline static GetHwndNoArgFn s_origGetFocus_{nullptr};
         inline static WindowFromPointFn s_origWindowFromPoint_{nullptr};
 
         GakuHookService hooks_{};
@@ -704,8 +665,6 @@ namespace GakuAutoTools
         void* targetGetAsyncKeyState_{nullptr};
         void* targetGetMessagePos_{nullptr};
         void* targetGetForegroundWindow_{nullptr};
-        void* targetGetActiveWindow_{nullptr};
-        void* targetGetFocus_{nullptr};
         void* targetWindowFromPoint_{nullptr};
 
         std::mutex gestureMutex_;

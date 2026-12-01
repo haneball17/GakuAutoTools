@@ -867,7 +867,7 @@ int main()
     // IMPORTANT: Neither Activate() nor OnRuntimeReady() may acquire Present hook eagerly!
     {
         std::lock_guard<std::mutex> lock(g_mock.hookMutex);
-        assert(g_mock.hooks.size() == 14); // 8 VirtualInput + 6 WindowGuard (zero Present hook)
+        assert(g_mock.hooks.size() == 12); // 6 VirtualInput + 6 WindowGuard (zero Present hook)
     }
 
     // 1. Auth guard check
@@ -1102,10 +1102,10 @@ int main()
     assert(frameAlias.headers.find("X-Frame-Source: screenshotmanager") != std::string::npos);
     assert(frameAlias.body == frameRaw.body);
 
-    // Still NO Present hook acquired while frame provider is active (8 VirtualInput + 6 WindowGuard)
+    // Still NO Present hook acquired while frame provider is active (6 VirtualInput + 6 WindowGuard)
     {
         std::lock_guard<std::mutex> lock(g_mock.hookMutex);
-        assert(g_mock.hooks.size() == 14);
+        assert(g_mock.hooks.size() == 12);
     }
 
     // 7. Unregister frame provider -> lazy self-owned Present hook acquired on /frame.raw
@@ -1115,8 +1115,8 @@ int main()
     assert(frameFallback.statusCode == 503);
     {
         std::lock_guard<std::mutex> lock(g_mock.hookMutex);
-        // Lazy Present hook was acquired (8 VirtualInput + 6 WindowGuard + 1 Present)
-        assert(g_mock.hooks.size() == 15);
+        // Lazy Present hook was acquired (6 VirtualInput + 6 WindowGuard + 1 Present)
+        assert(g_mock.hooks.size() == 13);
     }
     auto statusAfter = HttpCall(testPort, "GET", "/status", "", "secret-test-token");
     assert(statusAfter.statusCode == 200);
