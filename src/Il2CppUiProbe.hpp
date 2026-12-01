@@ -226,6 +226,22 @@ namespace GakuAutoTools
         using FnObjectGetClass = void* (*)(void*);
         using FnClassGetName = const char* (*)(void*);
         using FnStringNew = void* (*)(const char*);
+        using FnClassGetFields = void* (*)(void*, void**);
+        using FnFieldGetName = const char* (*)(void*);
+        using FnFieldGetFlags = int (*)(void*);
+        using FnFieldGetValueObject = void* (*)(void*, void*);
+        using FnClassGetParent = void* (*)(void*);
+        using FnClassIsEnum = bool (*)(void*);
+        using FnClassGetProperties = const void* (*)(void*, void**);
+        using FnPropertyGetName = const char* (*)(const void*);
+        using FnPropertyGetGetMethod = const void* (*)(const void*);
+
+        inline void* SafeFieldGetValueObject(FnFieldGetValueObject fn, void* obj, void* field) noexcept
+        {
+            if (!fn || !obj || !field) return nullptr;
+            __try { return fn(obj, field); }
+            __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+        }
 
         inline void* SafeInvoke(FnRuntimeInvoke fn, const void* method, void* obj, void** args, bool* outExc) noexcept
         {
@@ -409,6 +425,16 @@ namespace GakuAutoTools
             ok &= res("il2cpp_class_get_name", api_.classGetName);
             ok &= res("il2cpp_string_new", api_.stringNew);
 
+            res("il2cpp_class_get_fields", api_.classGetFields);
+            res("il2cpp_field_get_name", api_.fieldGetName);
+            res("il2cpp_field_get_flags", api_.fieldGetFlags);
+            res("il2cpp_field_get_value_object", api_.fieldGetValueObject);
+            res("il2cpp_class_get_parent", api_.classGetParent);
+            res("il2cpp_class_is_enum", api_.classIsEnum);
+            res("il2cpp_class_get_properties", api_.classGetProperties);
+            res("il2cpp_property_get_name", api_.propertyGetName);
+            res("il2cpp_property_get_get_method", api_.propertyGetGetMethod);
+
             if (!ok)
             {
                 outNote = "Missing one or more required IL2CPP exports";
@@ -423,6 +449,99 @@ namespace GakuAutoTools
         bool IsReady() const noexcept
         {
             return initialized_.load(std::memory_order_acquire);
+        }
+
+        std::string DumpTopScreenModelDiag(int maxDepth = 3) const
+        {
+            Json::Builder j;
+            j.BeginObject();
+            if (!initialized_.load(std::memory_order_acquire) || !tWindowPresenter_ || !mObjFindObjectsOfType_ || !mWindowGetTopScreen_)
+            {
+                j.KvBool("ok", false);
+                j.KvString("error", "il2cpp_or_window_presenter_not_ready");
+                j.EndObject();
+                return j.Take();
+            }
+            void* args[1]{tWindowPresenter_};
+            void* arr = Invoke(mObjFindObjectsOfType_, nullptr, args);
+            void* topScreen = nullptr;
+            std::string topName;
+            if (arr)
+            {
+                const int32_t len = api_.arrayLength(arr);
+                const int32_t hdr = api_.arrayHeaderSize();
+                for (int32_t i = 0; i < len; ++i)
+                {
+                    void* pres = Il2CppSeh::SafeReadRefArraySlot(arr, hdr, i);
+                    if (!pres) continue;
+                    void* scr = Invoke(mWindowGetTopScreen_, pres, nullptr);
+                    if (!scr) continue;
+                    const char* cls = Il2CppSeh::SafeClassName(api_.objectGetClass, api_.classGetName, scr);
+                    if (cls && cls[0])
+                    {
+                        topScreen = scr;
+                        topName = cls;
+                        break;
+                    }
+                }
+            }
+            j.KvBool("ok", topScreen != nullptr);
+            j.KvString("topScreen", topName);
+            if (topScreen)
+            {
+                std::unordered_set<void*> visited;
+                j.Key("model");
+                WriteDiagObject(topScreen, 0, maxDepth, visited, j);
+
+                // Targeted safe read of ExamParameterModel & JudgeParameter scalar properties
+                void* kScr = api_.objectGetClass ? api_.objectGetClass(topScreen) : nullptr;
+                const void* mGetParam = FindMethod(kScr, "get_Parameter", 0);
+                void* paramObj = mGetParam ? Invoke(mGetParam, topScreen, nullptr) : nullptr;
+                if (paramObj)
+                {
+                    j.Key("examParamProps");
+                    j.BeginObject();
+                    void* kParam = api_.objectGetClass ? api_.objectGetClass(paramObj) : nullptr;
+                    const char* kNames[] = {
+                        "RemainTurn", "ExtraTurn", "CurrentTurn", "LimitTurn",
+                        "Stamina", "MaxStamina", "ExamCardPlayCount", "TurnCardPlayCount",
+                        "IsTurnCardPlayEnd", "IsExamEndComplete"
+                    };
+                    for (const char* pn : kNames)
+                    {
+                        std::string gName = std::string("get_") + pn;
+                        const void* gm = FindMethod(kParam, gName.c_str(), 0);
+                        if (!gm) continue;
+                        void* val = Invoke(gm, paramObj, nullptr);
+                        j.Key(pn);
+                        WriteDiagObject(val, maxDepth, maxDepth, visited, j);
+                    }
+                    // Also inspect _judgeParameter / JudgeParameter
+                    const void* gmJudge = FindMethod(kParam, "get_JudgeParameter", 0);
+                    void* judgeObj = gmJudge ? Invoke(gmJudge, paramObj, nullptr) : nullptr;
+                    if (!judgeObj && api_.classGetFields && api_.fieldGetName && api_.fieldGetValueObject)
+                    {
+                        void* iter = nullptr;
+                        while (void* f = api_.classGetFields(kParam, &iter))
+                        {
+                            const char* fn = api_.fieldGetName(f);
+                            if (fn && std::strcmp(fn, "_judgeParameter") == 0)
+                            {
+                                judgeObj = Il2CppSeh::SafeFieldGetValueObject(api_.fieldGetValueObject, paramObj, f);
+                                break;
+                            }
+                        }
+                    }
+                    if (judgeObj)
+                    {
+                        j.Key("judgeParam");
+                        WriteDiagObject(judgeObj, 0, 1, visited, j);
+                    }
+                    j.EndObject();
+                }
+            }
+            j.EndObject();
+            return j.Take();
         }
 
         UiSnapshot CaptureSnapshot(int clientW, int clientH, const std::string& filterUtf8)
@@ -458,13 +577,18 @@ namespace GakuAutoTools
 
             void* mainCam = mCameraGetMain_ ? Invoke(mCameraGetMain_, nullptr, nullptr) : nullptr;
             snap.activeScene = ReadActiveSceneName();
-            snap.topScreen = ReadTopScreenName();
-            if (snap.topScreen.find("Exam") != std::string::npos)
+            void* topScreenObj = nullptr;
+            snap.topScreen = ReadTopScreenName(&topScreenObj);
+            if (snap.topScreen == "ExamScreenPresenter" && topScreenObj)
+            {
+                ProbeExamState(topScreenObj, snap.examState);
+            }
+            else if (snap.topScreen.find("Exam") != std::string::npos)
             {
                 snap.examState.present = true;
                 snap.examState.available = false;
                 snap.examState.sourceKind = "unavailable";
-                snap.examState.reason = "runtime_model_not_resolved";
+                snap.examState.reason = "unsupported_exam_presenter";
             }
 
             std::vector<void*> roots;
@@ -582,6 +706,15 @@ namespace GakuAutoTools
             Il2CppSeh::FnObjectGetClass objectGetClass{nullptr};
             Il2CppSeh::FnClassGetName classGetName{nullptr};
             Il2CppSeh::FnStringNew stringNew{nullptr};
+            Il2CppSeh::FnClassGetFields classGetFields{nullptr};
+            Il2CppSeh::FnFieldGetName fieldGetName{nullptr};
+            Il2CppSeh::FnFieldGetFlags fieldGetFlags{nullptr};
+            Il2CppSeh::FnFieldGetValueObject fieldGetValueObject{nullptr};
+            Il2CppSeh::FnClassGetParent classGetParent{nullptr};
+            Il2CppSeh::FnClassIsEnum classIsEnum{nullptr};
+            Il2CppSeh::FnClassGetProperties classGetProperties{nullptr};
+            Il2CppSeh::FnPropertyGetName propertyGetName{nullptr};
+            Il2CppSeh::FnPropertyGetGetMethod propertyGetGetMethod{nullptr};
         };
 
         void* FindClass(const char* assembly, const char* ns, const char* cls) const
@@ -752,6 +885,113 @@ namespace GakuAutoTools
             return ReadStringObj(Invoke(mObjGetName_, obj, nullptr));
         }
 
+        void WriteDiagObject(void* obj, int depth, int maxDepth, std::unordered_set<void*>& visited, Json::Builder& j) const
+        {
+            if (!obj) { j.Null(); return; }
+            void* k = api_.objectGetClass ? api_.objectGetClass(obj) : nullptr;
+            if (!k) { j.String("<null_class>"); return; }
+            const char* cname = api_.classGetName ? api_.classGetName(k) : "";
+            const std::string clsName = cname ? cname : "";
+            if (clsName == "String")
+            {
+                const std::string s = ReadStringObj(obj);
+                j.String("<str len=" + std::to_string(s.size()) + ">");
+                return;
+            }
+            void* kType = api_.classGetType ? api_.classGetType(k) : nullptr;
+            const int tc = (kType && api_.typeGetType) ? api_.typeGetType(kType) : -1;
+            const bool isEnum = api_.classIsEnum && api_.classIsEnum(k);
+            if (isEnum || (tc >= 0x02 && tc <= 0x0d))
+            {
+                if (void* unboxed = api_.objectUnbox ? api_.objectUnbox(obj) : nullptr)
+                {
+                    if (tc == 0x02)
+                    {
+                        bool b = false;
+                        if (Il2CppSeh::SafeUnboxBool(api_.objectUnbox, obj, b)) { j.Bool(b); return; }
+                    }
+                    int32_t iv = 0;
+                    if (Il2CppSeh::SafeUnboxInt(api_.objectUnbox, obj, iv))
+                    {
+                        if (isEnum) j.String("<enum:" + clsName + "=" + std::to_string(iv) + ">");
+                        else j.Int(iv);
+                        return;
+                    }
+                }
+                j.String("<scalar:" + clsName + ">");
+                return;
+            }
+            if (clsName.find("TMP_Text") != std::string::npos || clsName == "Transform" ||
+                clsName == "RectTransform" || clsName == "GameObject" || clsName == "Button" ||
+                clsName == "Image" || clsName == "Canvas" || clsName == "CancellationTokenSource")
+            {
+                j.String("<view:" + clsName + ">");
+                return;
+            }
+            if (depth >= maxDepth || !visited.insert(obj).second)
+            {
+                j.String("<obj:" + clsName + ">");
+                return;
+            }
+            j.BeginObject();
+            j.KvString("_type", clsName);
+            if (api_.classGetFields && api_.fieldGetName && api_.fieldGetValueObject)
+            {
+                j.Key("fields");
+                j.BeginObject();
+                int count = 0;
+                for (void* cur = k; cur && count < 40; cur = api_.classGetParent ? api_.classGetParent(cur) : nullptr)
+                {
+                    const char* pn = api_.classGetName ? api_.classGetName(cur) : "";
+                    if (pn && (std::strcmp(pn, "Object") == 0 || std::strcmp(pn, "MonoBehaviour") == 0 || std::strcmp(pn, "Behaviour") == 0))
+                        break;
+                    void* iter = nullptr;
+                    while (void* f = api_.classGetFields(cur, &iter))
+                    {
+                        if (++count > 40) break;
+                        const int flags = api_.fieldGetFlags ? api_.fieldGetFlags(f) : 0;
+                        if (flags & 0x0010) continue;
+                        const char* fn = api_.fieldGetName(f);
+                        if (!fn || !fn[0]) continue;
+                        void* fObj = Il2CppSeh::SafeFieldGetValueObject(api_.fieldGetValueObject, obj, f);
+                        j.Key(fn);
+                        WriteDiagObject(fObj, depth + 1, maxDepth, visited, j);
+                    }
+                }
+                j.EndObject();
+            }
+            if (depth < 2 &&
+                clsName.find("Dictionary") == std::string::npos &&
+                clsName.find("List`1") == std::string::npos &&
+                api_.classGetProperties && api_.propertyGetName && api_.propertyGetGetMethod)
+            {
+                j.Key("props");
+                j.BeginObject();
+                int pcount = 0;
+                for (void* cur = k; cur && pcount < 30; cur = api_.classGetParent ? api_.classGetParent(cur) : nullptr)
+                {
+                    const char* pn = api_.classGetName ? api_.classGetName(cur) : "";
+                    if (pn && (std::strcmp(pn, "Object") == 0 || std::strcmp(pn, "MonoBehaviour") == 0 || std::strcmp(pn, "Behaviour") == 0))
+                        break;
+                    void* iter = nullptr;
+                    while (const void* prop = api_.classGetProperties(cur, &iter))
+                    {
+                        if (++pcount > 30) break;
+                        const char* propName = api_.propertyGetName(prop);
+                        const void* getter = api_.propertyGetGetMethod(prop);
+                        if (!propName || !propName[0] || !getter) continue;
+                        if (api_.methodGetParamCount && api_.methodGetParamCount(getter) != 0) continue;
+                        if (api_.methodIsGeneric && api_.methodIsGeneric(getter)) continue;
+                        void* pObj = Invoke(getter, obj, nullptr);
+                        j.Key(propName);
+                        WriteDiagObject(pObj, depth + 1, maxDepth, visited, j);
+                    }
+                }
+                j.EndObject();
+            }
+            j.EndObject();
+        }
+
         std::string ReadActiveSceneName() const
         {
             if (!mSceneMgrGetActiveScene_ || !mSceneGetName_) return {};
@@ -762,8 +1002,9 @@ namespace GakuAutoTools
             return ReadStringObj(Invoke(mSceneGetName_, unboxed, nullptr));
         }
 
-        std::string ReadTopScreenName() const
+        std::string ReadTopScreenName(void** outTopScreenObj = nullptr) const
         {
+            if (outTopScreenObj) *outTopScreenObj = nullptr;
             if (!tWindowPresenter_ || !mObjFindObjectsOfType_ || !mWindowGetTopScreen_) return {};
             void* args[1]{tWindowPresenter_};
             void* arr = Invoke(mObjFindObjectsOfType_, nullptr, args);
@@ -777,9 +1018,120 @@ namespace GakuAutoTools
                 void* screen = Invoke(mWindowGetTopScreen_, pres, nullptr);
                 if (!screen) continue;
                 const char* cls = Il2CppSeh::SafeClassName(api_.objectGetClass, api_.classGetName, screen);
-                if (cls && cls[0]) return std::string(cls);
+                if (cls && cls[0])
+                {
+                    if (outTopScreenObj) *outTopScreenObj = screen;
+                    return std::string(cls);
+                }
             }
             return {};
+        }
+
+        void ProbeExamState(void* examScreenPresenter, ExamStateSnapshot& out) const
+        {
+            out.present = true;
+            out.available = false;
+            out.sourceKind = "unavailable";
+            if (!examScreenPresenter || !api_.objectGetClass)
+            {
+                out.reason = "presenter_null";
+                return;
+            }
+            void* kScr = api_.objectGetClass(examScreenPresenter);
+            const void* mGetParam = FindMethod(kScr, "get_Parameter", 0);
+            void* paramObj = mGetParam ? Invoke(mGetParam, examScreenPresenter, nullptr) : nullptr;
+            if (!paramObj)
+            {
+                out.reason = "exam_param_null";
+                return;
+            }
+            void* kParam = api_.objectGetClass(paramObj);
+            if (!kParam)
+            {
+                out.reason = "exam_param_class_null";
+                return;
+            }
+
+            char idBuf[48]{};
+            std::snprintf(idBuf, sizeof(idBuf), "exam-0x%llX",
+                          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(paramObj)));
+            out.examInstanceId = idBuf;
+
+            const int remainTurn = ReadInt(FindMethod(kParam, "get_RemainTurn", 0), paramObj, -1);
+            const int extraTurn = ReadInt(FindMethod(kParam, "get_ExtraTurn", 0), paramObj, 0);
+            const int currentTurn = ReadInt(FindMethod(kParam, "get_CurrentTurn", 0), paramObj, -1);
+            const int stamina = ReadInt(FindMethod(kParam, "get_Stamina", 0), paramObj, -1);
+            const int score = ReadInt(FindMethod(kParam, "get_JudgeParameter", 0), paramObj, -1);
+            const int cardPlayCount = ReadInt(FindMethod(kParam, "get_ExamCardPlayCount", 0), paramObj, 0);
+            const int turnCardPlayCount = ReadInt(FindMethod(kParam, "get_TurnCardPlayCount", 0), paramObj, 0);
+            const bool isExamEnd = ReadBool(FindMethod(kParam, "get_IsExamEndComplete", 0), paramObj, false);
+
+            bool isInProgress = true;
+            bool isCommandPlaying = false;
+            if (const void* mGetSeq = FindMethod(kScr, "get_Sequence", 0))
+            {
+                if (void* seqObj = Invoke(mGetSeq, examScreenPresenter, nullptr))
+                {
+                    if (void* kSeq = api_.objectGetClass(seqObj))
+                    {
+                        isInProgress = ReadBool(FindMethod(kSeq, "get_IsInProgress", 0), seqObj, true);
+                        isCommandPlaying = ReadBool(FindMethod(kSeq, "get_IsCommandPlaying", 0), seqObj, false);
+                    }
+                }
+            }
+
+            bool isBusy = false;
+            bool isPause = false;
+            int seqIdx = 0;
+            int postSeqIdx = 0;
+            if (const void* mGetModel = FindMethod(kScr, "get_Model", 0))
+            {
+                if (void* modelObj = Invoke(mGetModel, examScreenPresenter, nullptr))
+                {
+                    if (void* kModel = api_.objectGetClass(modelObj))
+                    {
+                        isBusy = ReadBool(FindMethod(kModel, "get_IsBusy", 0), modelObj, false);
+                        isPause = ReadBool(FindMethod(kModel, "get_IsPause", 0), modelObj, false);
+                        seqIdx = ReadInt(FindMethod(kModel, "get_CurrentPlayerSequenceIndex", 0), modelObj, 0);
+                        postSeqIdx = ReadInt(FindMethod(kModel, "get_PostPlayerSequenceIndex", 0), modelObj, 0);
+                    }
+                }
+            }
+
+            if (remainTurn < 0 || stamina < 0 || score < 0)
+            {
+                out.reason = "model_fields_missing";
+                return;
+            }
+
+            const int totalRemain = remainTurn + (extraTurn > 0 ? extraTurn : 0);
+            const bool stable = isInProgress && !isCommandPlaying && !isBusy && !isExamEnd;
+
+            ExamLogicSig curSig{currentTurn, totalRemain, stamina, score, cardPlayCount, turnCardPlayCount, seqIdx, postSeqIdx};
+            if (out.examInstanceId != lastExamInstanceId_)
+            {
+                lastExamInstanceId_ = out.examInstanceId;
+                lastExamSig_ = curSig;
+                examStateSeq_ = 1;
+            }
+            else if (stable && !(curSig == lastExamSig_))
+            {
+                lastExamSig_ = curSig;
+                ++examStateSeq_;
+            }
+
+            out.available = isInProgress && !isExamEnd;
+            out.sourceKind = "runtime_model";
+            out.stateSeq = examStateSeq_;
+            out.remainingTurns = totalRemain;
+            out.hp = stamina;
+            out.score = score;
+            out.stable = stable;
+            out.modalOpen = isPause;
+            out.occluded = isPause;
+            out.actionReflected = !isCommandPlaying && !isBusy;
+            if (!out.available)
+                out.reason = isExamEnd ? "exam_ended" : "exam_not_in_progress";
         }
 
         void* GetComponent(void* go, void* typeObj) const noexcept
@@ -964,8 +1316,30 @@ namespace GakuAutoTools
             }
         }
 
+        struct ExamLogicSig
+        {
+            int currentTurn{0};
+            int remainTurn{0};
+            int stamina{0};
+            int score{0};
+            int cardPlayCount{0};
+            int turnCardPlayCount{0};
+            int seqIdx{0};
+            int postSeqIdx{0};
+            bool operator==(const ExamLogicSig& o) const noexcept
+            {
+                return currentTurn == o.currentTurn && remainTurn == o.remainTurn &&
+                       stamina == o.stamina && score == o.score &&
+                       cardPlayCount == o.cardPlayCount && turnCardPlayCount == o.turnCardPlayCount &&
+                       seqIdx == o.seqIdx && postSeqIdx == o.postSeqIdx;
+            }
+        };
+
         std::atomic<bool> initialized_{false};
         mutable std::atomic<uint64_t> snapshotSeq_{0};
+        mutable std::string lastExamInstanceId_;
+        mutable ExamLogicSig lastExamSig_{};
+        mutable uint64_t examStateSeq_{0};
         bool symbolsResolved_{false};
         Il2CppApi api_{};
 

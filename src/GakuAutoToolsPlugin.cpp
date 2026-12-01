@@ -185,6 +185,7 @@ namespace
             j.String("input_backspace");
             j.String("bound_graceful_exit");
             j.String("ui_snapshot_seq");
+            j.String("r2_exam_direct");
             j.EndArray();
         }
         {
@@ -897,6 +898,21 @@ namespace
             std::string respJson;
             state.toolRegistry.InvokeTool(nameVal->stringValue, argsJson, httpStatus, respJson);
             return HttpResponse::Json(httpStatus, std::move(respJson));
+        }
+
+        if (req.method == "GET" && req.path == "/exam/probe")
+        {
+            if (!state.config.enableUiProbe)
+                return HttpResponse::Json(503, MakeErr("UI probe disabled by configuration"));
+            const int depth = std::clamp(std::atoi(QueryParam(req.query, "depth", "3").c_str()), 1, 4);
+            auto outJson = std::make_shared<std::string>();
+            std::string mtErr;
+            const bool ran = RunOnMainThread(state.mainThread, state.shuttingDown, 4000, [&state, outJson, depth]() {
+                *outJson = state.uiProbe.DumpTopScreenModelDiag(depth);
+            }, mtErr);
+            if (!ran)
+                return HttpResponse::Json(503, MakeErr(mtErr));
+            return HttpResponse::Json(200, *outJson);
         }
 
         if (req.method == "GET" && req.path == "/ui/snapshot")
