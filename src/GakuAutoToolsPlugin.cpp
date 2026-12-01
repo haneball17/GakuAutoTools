@@ -209,10 +209,12 @@ namespace
                 std::snprintf(buf, sizeof(buf), "0x%llX", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(h)));
                 return std::string(buf);
             };
+            j.KvBool("windowMinimized", wsnap.unityMinimized);
             j.Key("windowGuard");
             j.BeginObject();
             j.KvBool("hooksInstalled", wsnap.hooksInstalled);
             j.KvBool("keepBottom", wsnap.keepBottom);
+            j.KvBool("unityMinimized", wsnap.unityMinimized);
             j.KvString("unityHwnd", hexHwnd(wsnap.unityHwnd));
             j.KvString("panelHwnd", hexHwnd(wsnap.panelHwnd));
             j.KvString("consoleHwnd", hexHwnd(wsnap.consoleHwnd));
@@ -1069,6 +1071,12 @@ namespace
             }
             else
             {
+                const WindowGuardSnapshot wsnap = state.windowGuard.Snapshot();
+                if (wsnap.unityMinimized)
+                    return HttpResponse::Json(503, MakeErr("Unity window is minimized"));
+                int cw = 0, ch = 0;
+                if (!state.virtualInput.GetClientSize(cw, ch) || cw <= 0 || ch <= 0)
+                    return HttpResponse::Json(503, MakeErr("Invalid Unity client rect"));
                 if (!state.presentCapture.CaptureBgr24(reqW, reqH, bgr, outW, outH, unityFrame, err))
                     return HttpResponse::Json(503, MakeErr(err));
                 source = "present";

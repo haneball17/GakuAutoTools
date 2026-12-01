@@ -51,6 +51,23 @@ namespace GakuAutoTools
         UiRect rect;
     };
 
+    struct ExamStateSnapshot
+    {
+        bool present{false};
+        bool available{false};
+        std::string sourceKind{"unavailable"}; // "runtime_model" | "unavailable"
+        std::string examInstanceId;
+        uint64_t stateSeq{0};
+        int remainingTurns{-1};
+        int hp{-1};
+        int score{-1};
+        bool stable{false};
+        bool occluded{false};
+        bool modalOpen{false};
+        bool actionReflected{true};
+        std::string reason;
+    };
+
     struct UiSnapshot
     {
         bool runtimeReady{false};
@@ -65,6 +82,7 @@ namespace GakuAutoTools
         int nodesVisited{0};
         bool truncated{false};
         std::string error;
+        ExamStateSnapshot examState;
         std::vector<UiTextEntry> texts;
         std::vector<UiButtonEntry> buttons;
 
@@ -85,6 +103,30 @@ namespace GakuAutoTools
             j.KvInt("nodesVisited", nodesVisited);
             j.KvBool("truncated", truncated);
             if (!error.empty()) j.KvString("error", error);
+
+            if (examState.present)
+            {
+                j.Key("examState");
+                j.BeginObject();
+                j.KvBool("available", examState.available);
+                j.KvString("sourceKind", examState.sourceKind);
+                if (!examState.examInstanceId.empty())
+                    j.KvString("examInstanceId", examState.examInstanceId);
+                j.KvUInt("stateSeq", examState.stateSeq);
+                if (examState.remainingTurns >= 0)
+                    j.KvInt("remainingTurns", examState.remainingTurns);
+                if (examState.hp >= 0)
+                    j.KvInt("hp", examState.hp);
+                if (examState.score >= 0)
+                    j.KvInt("score", examState.score);
+                j.KvBool("stable", examState.stable);
+                j.KvBool("occluded", examState.occluded);
+                j.KvBool("modalOpen", examState.modalOpen);
+                j.KvBool("actionReflected", examState.actionReflected);
+                if (!examState.reason.empty())
+                    j.KvString("reason", examState.reason);
+                j.EndObject();
+            }
 
             j.Key("texts");
             j.BeginArray();
@@ -417,6 +459,13 @@ namespace GakuAutoTools
             void* mainCam = mCameraGetMain_ ? Invoke(mCameraGetMain_, nullptr, nullptr) : nullptr;
             snap.activeScene = ReadActiveSceneName();
             snap.topScreen = ReadTopScreenName();
+            if (snap.topScreen.find("Exam") != std::string::npos)
+            {
+                snap.examState.present = true;
+                snap.examState.available = false;
+                snap.examState.sourceKind = "unavailable";
+                snap.examState.reason = "runtime_model_not_resolved";
+            }
 
             std::vector<void*> roots;
             std::unordered_set<void*> seenRoots;

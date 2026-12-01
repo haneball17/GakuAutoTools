@@ -15,6 +15,7 @@
 #include "../include/GakuPaths.h"
 #include "../include/GakuAutoToolsRegistry.h"
 #include "../src/Config.hpp"
+#include "../src/Il2CppUiProbe.hpp"
 #include "../src/JsonWriter.hpp"
 #include "../src/PresentCapture.hpp"
 #include "../src/ToolRegistry.hpp"
@@ -1190,6 +1191,44 @@ int main()
         SetEnvironmentVariableW(L"GAKU_AUTOTOOLS_MUTE", nullptr);
     }
     std::printf("[PASS] WindowGuard (taskbar fix + keep-bottom hooks), AudioMuteGuard & Config env flags\n");
+
+    // 7b. Structured examState serialization (unavailable and runtime_model) & windowMinimized status field
+    {
+        auto stAfter = HttpCall(testPort, "GET", "/status", "", "secret-test-token");
+        assert(stAfter.statusCode == 200);
+        assert(stAfter.body.find("\"windowMinimized\":false") != std::string::npos);
+
+        GakuAutoTools::UiSnapshot snapUnavail;
+        snapUnavail.runtimeReady = true;
+        snapUnavail.snapshotSeq = 7;
+        snapUnavail.topScreen = "ExamScreenPresenter";
+        snapUnavail.examState.present = true;
+        snapUnavail.examState.available = false;
+        snapUnavail.examState.sourceKind = "unavailable";
+        snapUnavail.examState.reason = "runtime_model_not_resolved";
+        const std::string j1 = snapUnavail.ToJson(false);
+        assert(j1.find("\"examState\":{\"available\":false,\"sourceKind\":\"unavailable\"") != std::string::npos);
+
+        GakuAutoTools::UiSnapshot snapOk;
+        snapOk.runtimeReady = true;
+        snapOk.snapshotSeq = 8;
+        snapOk.topScreen = "ExamScreenPresenter";
+        snapOk.examState.present = true;
+        snapOk.examState.available = true;
+        snapOk.examState.sourceKind = "runtime_model";
+        snapOk.examState.examInstanceId = "exam-0x1234";
+        snapOk.examState.stateSeq = 3;
+        snapOk.examState.remainingTurns = 9;
+        snapOk.examState.hp = 17;
+        snapOk.examState.score = 0;
+        snapOk.examState.stable = true;
+        const std::string j2 = snapOk.ToJson(false);
+        assert(j2.find("\"sourceKind\":\"runtime_model\"") != std::string::npos);
+        assert(j2.find("\"stateSeq\":3") != std::string::npos);
+        assert(j2.find("\"remainingTurns\":9") != std::string::npos);
+        assert(j2.find("\"hp\":17") != std::string::npos);
+        assert(j2.find("\"score\":0") != std::string::npos);
+    }
 
     // 8. Unregister owner removes dynamic plugin tools
     assert(g_mock.registry.unregisterOwner(g_mock.registry.context, "gakumotion") == GAKU_OK);
