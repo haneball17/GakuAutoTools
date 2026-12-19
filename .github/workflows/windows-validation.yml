@@ -14,6 +14,38 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/checkout@v4
+        with:
+          repository: Gaku-Mod-Tools/GakuLoader-API
+          ref: b5c3efc5dae600d95ee91c01d0d92c60726a8562
+          sparse-checkout: include
+          path: contracts/loader
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: crested-ezios/GakuMotion
+          ref: 276640d4de0bfb0d8c90aa6090a75ccd1b4044aa
+          sparse-checkout: include
+          path: contracts/motion
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: crested-ezios/ScreenshotManager
+          ref: 848fff2a9162bbee20cadd0d81a0dde7950c3c7b
+          sparse-checkout: include
+          path: contracts/screenshot
+          persist-credentials: false
+
+      - name: Verify all contract headers and rejection cases
+        shell: powershell
+        run: >
+          .\tests\test_contract_headers.ps1
+          -LoaderIncludeRoot contracts/loader/include
+          -MotionIncludeRoot contracts/motion/include
+          -ScreenshotIncludeRoot contracts/screenshot/include
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
