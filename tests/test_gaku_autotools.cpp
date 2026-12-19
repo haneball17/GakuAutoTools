@@ -744,10 +744,319 @@ namespace
 
         std::printf("[PASS] MainThread timeout cancellation & safe late completion\n");
     }
+    void WriteJsonStringField(GakuAutoTools::Json::Builder& j, const char* key, const std::string& val)
+    {
+        j.KvString(key, val);
+    }
+
+    void ExportVectorEntry(GakuAutoTools::Json::Builder& j,
+                           const char* id,
+                           const char* capability,
+                           const char* polarity,
+                           const char* producer,
+                           const char* method,
+                           const char* path,
+                           const std::string& requestBody,
+                           int httpStatus,
+                           const std::string& rawBody,
+                           const std::string& headers = "")
+    {
+        j.BeginObject();
+        j.KvString("id", id);
+        j.KvString("capability", capability);
+        j.KvString("polarity", polarity);
+        j.KvString("producer", producer);
+        j.KvString("method", method);
+        j.KvString("path", path);
+        j.KvString("requestBody", requestBody);
+        j.KvInt("httpStatus", httpStatus);
+        if (!headers.empty())
+            j.KvString("headers", headers);
+        j.KvString("rawBody", rawBody);
+        j.EndObject();
+    }
+
+    std::string RunVectorExportsAndPerf(uint16_t testPort, const std::string& token, int perfRuns)
+    {
+        using Clock = std::chrono::steady_clock;
+
+        GakuAutoTools::Json::Builder j;
+        j.BeginObject();
+        j.KvString("schema", "gaku.autotools.protocol_vectors.raw.v1");
+        j.KvString("pluginVersion", "0.2.0-candidate");
+
+        j.Key("samples");
+        j.BeginArray();
+
+        // Core endpoints
+        {
+            auto rStatus = HttpCall(testPort, "GET", "/status", "", token);
+            ExportVectorEntry(j, "status.ok", "core", "positive", "http_dll",
+                              "GET", "/status", "", rStatus.statusCode, rStatus.body);
+
+            auto rHealth = HttpCall(testPort, "GET", "/health", "", token);
+            ExportVectorEntry(j, "health.ok", "core", "positive", "http_dll",
+                              "GET", "/health", "", rHealth.statusCode, rHealth.body);
+
+            auto rTools = HttpCall(testPort, "GET", "/tools", "", token);
+            ExportVectorEntry(j, "tools.ok", "core", "positive", "http_dll",
+                              "GET", "/tools", "", rTools.statusCode, rTools.body);
+
+            auto rUnauth = HttpCall(testPort, "GET", "/status");
+            ExportVectorEntry(j, "status.unauth", "virtual_input_ready_signal", "rejection", "http_dll",
+                              "GET", "/status", "", rUnauth.statusCode, rUnauth.body);
+
+            // Positive virtual_input_ready_signal sample is /status with windowFound=true, virtualInputHooks=true
+            ExportVectorEntry(j, "virtual_input_ready_signal.ok", "virtual_input_ready_signal", "positive", "http_dll",
+                              "GET", "/status", "", rStatus.statusCode, rStatus.body);
+        }
+
+        // present_capture: positive (mock frame provider registered) & rejection (no provider -> 503)
+        {
+            GakuAutoToolsFrameProviderV1 fp{};
+            fp.abiVersion = GAKU_AUTOTOOLS_REGISTRY_VERSION;
+            fp.structSize = sizeof(fp);
+            fp.ownerPluginId = "screenshotmanager";
+            fp.captureBgr24 = &MockCaptureBgr24Provider;
+            g_mock.registry.registerFrameProvider(g_mock.registry.context, &fp);
+
+            auto rFrameOk = HttpCall(testPort, "GET", "/frame.raw?width=4&height=2", "", token);
+            const std::string frameSummary =
+                std::string(R"({"byteLength":)") + std::to_string(rFrameOk.body.size()) + "}";
+            ExportVectorEntry(j, "present_capture.ok", "present_capture", "positive", "http_dll",
+                              "GET", "/frame.raw?width=4&height=2", "", rFrameOk.statusCode, frameSummary, rFrameOk.headers);
+
+            g_mock.registry.unregisterFrameProvider(g_mock.registry.context, "screenshotmanager");
+            auto rFrameErr = HttpCall(testPort, "GET", "/frame.raw?width=4&height=2", "", token);
+            ExportVectorEntry(j, "present_capture.unavailable", "present_capture", "rejection", "http_dll",
+                              "GET", "/frame.raw?width=4&height=2", "", rFrameErr.statusCode, rFrameErr.body);
+        }
+
+        // virtual_input: positive (base.tap) & rejection (invalid types)
+        {
+            const std::string tapOkReq = R"({"name":"base.tap","arguments":{"x":123,"y":245,"holdMs":20}})";
+            auto rTapOk = HttpCall(testPort, "POST", "/call", tapOkReq, token);
+            ExportVectorEntry(j, "virtual_input.ok", "virtual_input", "positive", "http_dll",
+                              "POST", "/call", tapOkReq, rTapOk.statusCode, rTapOk.body);
+
+            const std::string tapBadReq = R"({"x":"bad","y":245})";
+            auto rTapBad = HttpCall(testPort, "POST", "/input/tap", tapBadReq, token);
+            ExportVectorEntry(j, "virtual_input.invalid_args", "virtual_input", "rejection", "http_dll",
+                              "POST", "/input/tap", tapBadReq, rTapBad.statusCode, rTapBad.body);
+        }
+
+        // input_text: positive & rejection
+        {
+            const std::string textOkReq = R"({"text":"Ab1"})";
+            auto rTextOk = HttpCall(testPort, "POST", "/input/text", textOkReq, token);
+            ExportVectorEntry(j, "input_text.ok", "input_text", "positive", "http_dll",
+                              "POST", "/input/text", textOkReq, rTextOk.statusCode, rTextOk.body);
+
+            const std::string textBadReq = R"({"text":""})";
+            auto rTextBad = HttpCall(testPort, "POST", "/input/text", textBadReq, token);
+            ExportVectorEntry(j, "input_text.empty", "input_text", "rejection", "http_dll",
+                              "POST", "/input/text", textBadReq, rTextBad.statusCode, rTextBad.body);
+        }
+
+        // input_backspace: positive & rejection
+        {
+            const std::string bsOkReq = R"({"count":2})";
+            auto rBsOk = HttpCall(testPort, "POST", "/input/backspace", bsOkReq, token);
+            ExportVectorEntry(j, "input_backspace.ok", "input_backspace", "positive", "http_dll",
+                              "POST", "/input/backspace", bsOkReq, rBsOk.statusCode, rBsOk.body);
+
+            const std::string bsBadReq = R"({"count":-1})";
+            auto rBsBad = HttpCall(testPort, "POST", "/input/backspace", bsBadReq, token);
+            ExportVectorEntry(j, "input_backspace.negative", "input_backspace", "rejection", "http_dll",
+                              "POST", "/input/backspace", bsBadReq, rBsBad.statusCode, rBsBad.body);
+        }
+
+        // bound_graceful_exit: positive (dryRun) & rejections (pid mismatch, startTime mismatch)
+        {
+            const std::string exitOkReq = R"({"installDir":"C:\\mock","dryRun":true})";
+            auto rExitOk = HttpCall(testPort, "POST", "/lifecycle/exit", exitOkReq, token);
+            ExportVectorEntry(j, "bound_graceful_exit.ok", "bound_graceful_exit", "positive", "http_dll",
+                              "POST", "/lifecycle/exit", exitOkReq, rExitOk.statusCode, rExitOk.body);
+
+            const std::string exitBadPidReq = R"({"pid":99999999})";
+            auto rExitBadPid = HttpCall(testPort, "POST", "/lifecycle/exit", exitBadPidReq, token);
+            ExportVectorEntry(j, "bound_graceful_exit.pid_mismatch", "bound_graceful_exit", "rejection", "http_dll",
+                              "POST", "/lifecycle/exit", exitBadPidReq, rExitBadPid.statusCode, rExitBadPid.body);
+
+            const std::string exitBadStartReq = R"({"startTime":"1"})";
+            auto rExitBadStart = HttpCall(testPort, "POST", "/lifecycle/exit", exitBadStartReq, token);
+            ExportVectorEntry(j, "bound_graceful_exit.start_time_mismatch", "bound_graceful_exit", "rejection", "http_dll",
+                              "POST", "/lifecycle/exit", exitBadStartReq, rExitBadStart.statusCode, rExitBadStart.body);
+        }
+
+        // unity_ui_snapshot & ui_snapshot_seq: positive via real UiSnapshot::ToJson, rejection via real HTTP /ui/snapshot (no IL2CPP)
+        {
+            GakuAutoTools::UiSnapshot snapPos;
+            snapPos.runtimeReady = true;
+            snapPos.snapshotSeq = 8;
+            snapPos.ticks = 42;
+            snapPos.activeScene = "ExamScene";
+            snapPos.topScreen = "ExamScreenPresenter";
+            snapPos.screenWidth = 720;
+            snapPos.screenHeight = 1280;
+            snapPos.clientWidth = 540;
+            snapPos.clientHeight = 960;
+            snapPos.nodesVisited = 12;
+            snapPos.truncated = false;
+            GakuAutoTools::UiTextEntry te{};
+            te.kind = "tmp_text";
+            te.text = "TURN 9";
+            te.name = "TurnText";
+            te.path = "Canvas/TurnText";
+            te.rect = {10, 20, 100, 30, 60, 35, true};
+            snapPos.texts.push_back(te);
+            GakuAutoTools::UiButtonEntry be{};
+            be.kind = "button";
+            be.name = "EndTurnBtn";
+            be.path = "Canvas/EndTurnBtn";
+            be.label = "OK";
+            be.interactable = true;
+            be.rect = {200, 900, 140, 60, 270, 930, true};
+            snapPos.buttons.push_back(be);
+            const std::string snapPosJson = snapPos.ToJson(true);
+
+            ExportVectorEntry(j, "unity_ui_snapshot.ok", "unity_ui_snapshot", "positive", "ui_snapshot_to_json",
+                              "LOCAL", "UiSnapshot::ToJson(true)", "", 200, snapPosJson);
+            ExportVectorEntry(j, "ui_snapshot_seq.ok", "ui_snapshot_seq", "positive", "ui_snapshot_to_json",
+                              "LOCAL", "UiSnapshot::ToJson(true)", "", 200, snapPosJson);
+
+            auto rSnapHttp = HttpCall(testPort, "GET", "/ui/snapshot", "", token);
+            ExportVectorEntry(j, "unity_ui_snapshot.runtime_not_ready", "unity_ui_snapshot", "rejection", "http_dll",
+                              "GET", "/ui/snapshot", "", rSnapHttp.statusCode, rSnapHttp.body);
+            ExportVectorEntry(j, "ui_snapshot_seq.runtime_not_ready", "ui_snapshot_seq", "rejection", "http_dll",
+                              "GET", "/ui/snapshot", "", rSnapHttp.statusCode, rSnapHttp.body);
+        }
+
+        // r2_exam_direct: positive (runtime_model with score=0), rejection (unavailable), plus real /exam/probe
+        {
+            GakuAutoTools::UiSnapshot snapExamOk;
+            snapExamOk.runtimeReady = true;
+            snapExamOk.snapshotSeq = 8;
+            snapExamOk.ticks = 42;
+            snapExamOk.topScreen = "ExamScreenPresenter";
+            snapExamOk.examState.present = true;
+            snapExamOk.examState.available = true;
+            snapExamOk.examState.sourceKind = "runtime_model";
+            snapExamOk.examState.examInstanceId = "exam-0x1234";
+            snapExamOk.examState.stateSeq = 3;
+            snapExamOk.examState.remainingTurns = 9;
+            snapExamOk.examState.hp = 17;
+            snapExamOk.examState.score = 0;
+            snapExamOk.examState.stable = true;
+            snapExamOk.examState.occluded = false;
+            snapExamOk.examState.modalOpen = false;
+            snapExamOk.examState.actionReflected = true;
+            ExportVectorEntry(j, "r2_exam_direct.ok", "r2_exam_direct", "positive", "ui_snapshot_to_json",
+                              "LOCAL", "UiSnapshot::ToJson(false)", "", 200, snapExamOk.ToJson(false));
+
+            GakuAutoTools::UiSnapshot snapExamUnavail;
+            snapExamUnavail.runtimeReady = true;
+            snapExamUnavail.snapshotSeq = 7;
+            snapExamUnavail.topScreen = "ExamScreenPresenter";
+            snapExamUnavail.examState.present = true;
+            snapExamUnavail.examState.available = false;
+            snapExamUnavail.examState.sourceKind = "unavailable";
+            snapExamUnavail.examState.reason = "runtime_model_not_resolved";
+            ExportVectorEntry(j, "r2_exam_direct.unavailable", "r2_exam_direct", "rejection", "ui_snapshot_to_json",
+                              "LOCAL", "UiSnapshot::ToJson(false)", "", 200, snapExamUnavail.ToJson(false));
+
+            auto rExamProbe = HttpCall(testPort, "GET", "/exam/probe?depth=2", "", token);
+            ExportVectorEntry(j, "r2_exam_direct.probe_no_runtime", "r2_exam_direct", "rejection", "http_dll",
+                              "GET", "/exam/probe?depth=2", "", rExamProbe.statusCode, rExamProbe.body);
+        }
+
+        j.EndArray();
+
+        // Perf measurements: warmup 5 + perfRuns timed iterations
+        const int warmup = 5;
+        const int runs = perfRuns > 0 ? perfRuns : 20;
+
+        GakuAutoTools::UiSnapshot perfSnap;
+        perfSnap.runtimeReady = true;
+        perfSnap.snapshotSeq = 8;
+        perfSnap.ticks = 42;
+        perfSnap.topScreen = "ExamScreenPresenter";
+        perfSnap.examState.present = true;
+        perfSnap.examState.available = true;
+        perfSnap.examState.sourceKind = "runtime_model";
+        perfSnap.examState.examInstanceId = "exam-0x1234";
+        perfSnap.examState.stateSeq = 3;
+        perfSnap.examState.remainingTurns = 9;
+        perfSnap.examState.hp = 17;
+        perfSnap.examState.score = 0;
+        perfSnap.examState.stable = true;
+
+        for (int i = 0; i < warmup; ++i)
+        {
+            volatile size_t n = perfSnap.ToJson(false).size();
+            (void)n;
+        }
+        std::vector<double> snapUs;
+        snapUs.reserve(static_cast<size_t>(runs));
+        for (int i = 0; i < runs; ++i)
+        {
+            const auto t0 = Clock::now();
+            std::string s = perfSnap.ToJson(false);
+            const auto t1 = Clock::now();
+            (void)s;
+            snapUs.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+
+        for (int i = 0; i < warmup; ++i)
+        {
+            auto r = HttpCall(testPort, "GET", "/status", "", token);
+            (void)r;
+        }
+        std::vector<double> statusHttpUs;
+        statusHttpUs.reserve(static_cast<size_t>(runs));
+        for (int i = 0; i < runs; ++i)
+        {
+            const auto t0 = Clock::now();
+            auto r = HttpCall(testPort, "GET", "/status", "", token);
+            const auto t1 = Clock::now();
+            (void)r;
+            statusHttpUs.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+
+        j.Key("perf");
+        j.BeginObject();
+        j.KvInt("warmupRuns", warmup);
+        j.KvInt("measuredRuns", runs);
+        j.Key("uiSnapshotToJsonUs");
+        j.BeginArray();
+        for (double v : snapUs) j.Int(static_cast<int64_t>(v + 0.5));
+        j.EndArray();
+        j.Key("statusHttpLoopbackUs");
+        j.BeginArray();
+        for (double v : statusHttpUs) j.Int(static_cast<int64_t>(v + 0.5));
+        j.EndArray();
+        j.EndObject();
+
+        j.EndObject();
+        return j.Take();
+    }
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    std::string exportPath;
+    int perfRuns = 20;
+    for (int i = 1; i < argc; ++i)
+    {
+        if (std::strcmp(argv[i], "--export-vectors") == 0 && i + 1 < argc)
+        {
+            exportPath = argv[++i];
+        }
+        else if (std::strcmp(argv[i], "--perf-runs") == 0 && i + 1 < argc)
+        {
+            perfRuns = std::atoi(argv[++i]);
+        }
+    }
     WSADATA wsa{};
     assert(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
 
@@ -1228,6 +1537,18 @@ int main()
         assert(j2.find("\"remainingTurns\":9") != std::string::npos);
         assert(j2.find("\"hp\":17") != std::string::npos);
         assert(j2.find("\"score\":0") != std::string::npos);
+    }
+
+    if (!exportPath.empty())
+    {
+        const std::string rawJson = RunVectorExportsAndPerf(testPort, "secret-test-token", perfRuns);
+        FILE* fp = nullptr;
+        fopen_s(&fp, exportPath.c_str(), "wb");
+        assert(fp != nullptr);
+        const size_t written = std::fwrite(rawJson.data(), 1, rawJson.size(), fp);
+        std::fclose(fp);
+        assert(written == rawJson.size());
+        std::printf("[PASS] Exported raw protocol vectors to %s (%zu bytes)\n", exportPath.c_str(), rawJson.size());
     }
 
     // 8. Unregister owner removes dynamic plugin tools
