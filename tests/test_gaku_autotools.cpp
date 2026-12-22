@@ -17,6 +17,7 @@
 #include "../include/GakuAutoToolsRegistry.h"
 #include "../src/Config.hpp"
 #include "../src/DesktopUiPanel.hpp"
+#include "../src/Il2CppUiProbe.hpp"
 #include "../src/JsonWriter.hpp"
 #include "../src/PresentCapture.hpp"
 #include "../src/ToolRegistry.hpp"
@@ -49,9 +50,12 @@ namespace
         UINT msg{0};
         int x{0};
         int y{0};
+        WPARAM wParam{0};
         POINT spoofedCursor{};
         SHORT keyState{0};
         SHORT asyncKeyState{0};
+        HWND spoofedForeground{nullptr};
+        HWND spoofedWindowAtPoint{nullptr};
     };
 
     struct MockHostState
@@ -64,6 +68,11 @@ namespace
         void* detourGetCursorPos{nullptr};
         void* detourGetKeyState{nullptr};
         void* detourGetAsyncKeyState{nullptr};
+        void* detourGetMessagePos{nullptr};
+        void* detourGetForegroundWindow{nullptr};
+        void* detourGetActiveWindow{nullptr};
+        void* detourGetFocus{nullptr};
+        void* detourWindowFromPoint{nullptr};
         void* detourShowWindow{nullptr};
         void* detourSetWindowPos{nullptr};
         void* detourSetForegroundWindow{nullptr};
@@ -148,6 +157,11 @@ namespace
 
     SHORT WINAPI MockOrigGetKeyState(int) { return 0; }
     SHORT WINAPI MockOrigGetAsyncKeyState(int) { return 0; }
+    DWORD WINAPI MockOrigGetMessagePos() { return MAKELONG(999, 888); }
+    HWND WINAPI MockOrigGetForegroundWindow() { return nullptr; }
+    HWND WINAPI MockOrigGetActiveWindow() { return nullptr; }
+    HWND WINAPI MockOrigGetFocus() { return nullptr; }
+    HWND WINAPI MockOrigWindowFromPoint(POINT) { return nullptr; }
     BOOL WINAPI MockOrigShowWindow(HWND, int cmd)
     {
         ++g_mock.origShowWindowCalls;
@@ -195,6 +209,31 @@ namespace
         {
             g_mock.detourGetAsyncKeyState = detour;
             orig = reinterpret_cast<void*>(&MockOrigGetAsyncKeyState);
+        }
+        else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "GetMessagePos")))
+        {
+            g_mock.detourGetMessagePos = detour;
+            orig = reinterpret_cast<void*>(&MockOrigGetMessagePos);
+        }
+        else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "GetForegroundWindow")))
+        {
+            g_mock.detourGetForegroundWindow = detour;
+            orig = reinterpret_cast<void*>(&MockOrigGetForegroundWindow);
+        }
+        else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "GetActiveWindow")))
+        {
+            g_mock.detourGetActiveWindow = detour;
+            orig = reinterpret_cast<void*>(&MockOrigGetActiveWindow);
+        }
+        else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "GetFocus")))
+        {
+            g_mock.detourGetFocus = detour;
+            orig = reinterpret_cast<void*>(&MockOrigGetFocus);
+        }
+        else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "WindowFromPoint")))
+        {
+            g_mock.detourWindowFromPoint = detour;
+            orig = reinterpret_cast<void*>(&MockOrigWindowFromPoint);
         }
         else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "ShowWindow")))
         {
@@ -341,10 +380,12 @@ namespace
 
     LRESULT CALLBACK UnityTestWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     {
-        if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP)
+        if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
+            msg == WM_CHAR || msg == WM_KEYDOWN || msg == WM_KEYUP)
         {
             RecordedMsg rec{};
             rec.msg = msg;
+            rec.wParam = wParam;
             rec.x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
             rec.y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
 
@@ -362,6 +403,16 @@ namespace
             {
                 auto fn = reinterpret_cast<SHORT(WINAPI*)(int)>(g_mock.detourGetAsyncKeyState);
                 rec.asyncKeyState = fn(VK_LBUTTON);
+            }
+            if (g_mock.detourGetForegroundWindow)
+            {
+                auto fn = reinterpret_cast<HWND(WINAPI*)()>(g_mock.detourGetForegroundWindow);
+                rec.spoofedForeground = fn();
+            }
+            if (g_mock.detourWindowFromPoint)
+            {
+                auto fn = reinterpret_cast<HWND(WINAPI*)(POINT)>(g_mock.detourWindowFromPoint);
+                rec.spoofedWindowAtPoint = fn(rec.spoofedCursor);
             }
             std::lock_guard<std::mutex> lock(g_mock.msgMutex);
             g_mock.messages.push_back(rec);
@@ -845,10 +896,320 @@ namespace
         assert(active.find("Active") == 0);
         std::printf("[PASS] DesktopUiPanel 4-language strings, tooltips & Sentence case\n");
     }
+
+    void WriteJsonStringField(GakuAutoTools::Json::Builder& j, const char* key, const std::string& val)
+    {
+        j.KvString(key, val);
+    }
+
+    void ExportVectorEntry(GakuAutoTools::Json::Builder& j,
+                           const char* id,
+                           const char* capability,
+                           const char* polarity,
+                           const char* producer,
+                           const char* method,
+                           const char* path,
+                           const std::string& requestBody,
+                           int httpStatus,
+                           const std::string& rawBody,
+                           const std::string& headers = "")
+    {
+        j.BeginObject();
+        j.KvString("id", id);
+        j.KvString("capability", capability);
+        j.KvString("polarity", polarity);
+        j.KvString("producer", producer);
+        j.KvString("method", method);
+        j.KvString("path", path);
+        j.KvString("requestBody", requestBody);
+        j.KvInt("httpStatus", httpStatus);
+        if (!headers.empty())
+            j.KvString("headers", headers);
+        j.KvString("rawBody", rawBody);
+        j.EndObject();
+    }
+
+    std::string RunVectorExportsAndPerf(uint16_t testPort, const std::string& token, int perfRuns)
+    {
+        using Clock = std::chrono::steady_clock;
+
+        GakuAutoTools::Json::Builder j;
+        j.BeginObject();
+        j.KvString("schema", "gaku.autotools.protocol_vectors.raw.v1");
+        j.KvString("pluginVersion", GakuAutoTools::kPluginVersion);
+
+        j.Key("samples");
+        j.BeginArray();
+
+        // Core endpoints
+        {
+            auto rStatus = HttpCall(testPort, "GET", "/status", "", token);
+            ExportVectorEntry(j, "status.ok", "core", "positive", "http_dll",
+                              "GET", "/status", "", rStatus.statusCode, rStatus.body);
+
+            auto rHealth = HttpCall(testPort, "GET", "/health", "", token);
+            ExportVectorEntry(j, "health.ok", "core", "positive", "http_dll",
+                              "GET", "/health", "", rHealth.statusCode, rHealth.body);
+
+            auto rTools = HttpCall(testPort, "GET", "/tools", "", token);
+            ExportVectorEntry(j, "tools.ok", "core", "positive", "http_dll",
+                              "GET", "/tools", "", rTools.statusCode, rTools.body);
+
+            auto rUnauth = HttpCall(testPort, "GET", "/status");
+            ExportVectorEntry(j, "status.unauth", "virtual_input_ready_signal", "rejection", "http_dll",
+                              "GET", "/status", "", rUnauth.statusCode, rUnauth.body);
+
+            // Positive virtual_input_ready_signal sample is /status with windowFound=true, virtualInputHooks=true
+            ExportVectorEntry(j, "virtual_input_ready_signal.ok", "virtual_input_ready_signal", "positive", "http_dll",
+                              "GET", "/status", "", rStatus.statusCode, rStatus.body);
+        }
+
+        // present_capture: positive (mock frame provider registered) & rejection (no provider -> 503)
+        {
+            GakuAutoToolsFrameProviderV1 fp{};
+            fp.abiVersion = GAKU_AUTOTOOLS_REGISTRY_VERSION;
+            fp.structSize = sizeof(fp);
+            fp.ownerPluginId = "screenshotmanager";
+            fp.captureBgr24 = &MockCaptureBgr24Provider;
+            g_mock.registry.registerFrameProvider(g_mock.registry.context, &fp);
+
+            auto rFrameOk = HttpCall(testPort, "GET", "/frame.raw?width=4&height=2", "", token);
+            const std::string frameSummary =
+                std::string(R"({"byteLength":)") + std::to_string(rFrameOk.body.size()) + "}";
+            ExportVectorEntry(j, "present_capture.ok", "present_capture", "positive", "http_dll",
+                              "GET", "/frame.raw?width=4&height=2", "", rFrameOk.statusCode, frameSummary, rFrameOk.headers);
+
+            g_mock.registry.unregisterFrameProvider(g_mock.registry.context, "screenshotmanager");
+            auto rFrameErr = HttpCall(testPort, "GET", "/frame.raw?width=4&height=2", "", token);
+            ExportVectorEntry(j, "present_capture.unavailable", "present_capture", "rejection", "http_dll",
+                              "GET", "/frame.raw?width=4&height=2", "", rFrameErr.statusCode, rFrameErr.body);
+        }
+
+        // virtual_input: positive (base.tap) & rejection (invalid types)
+        {
+            const std::string tapOkReq = R"({"name":"base.tap","arguments":{"x":123,"y":245,"holdMs":20}})";
+            auto rTapOk = HttpCall(testPort, "POST", "/call", tapOkReq, token);
+            ExportVectorEntry(j, "virtual_input.ok", "virtual_input", "positive", "http_dll",
+                              "POST", "/call", tapOkReq, rTapOk.statusCode, rTapOk.body);
+
+            const std::string tapBadReq = R"({"x":"bad","y":245})";
+            auto rTapBad = HttpCall(testPort, "POST", "/input/tap", tapBadReq, token);
+            ExportVectorEntry(j, "virtual_input.invalid_args", "virtual_input", "rejection", "http_dll",
+                              "POST", "/input/tap", tapBadReq, rTapBad.statusCode, rTapBad.body);
+        }
+
+        // input_text: positive & rejection
+        {
+            const std::string textOkReq = R"({"text":"Ab1"})";
+            auto rTextOk = HttpCall(testPort, "POST", "/input/text", textOkReq, token);
+            ExportVectorEntry(j, "input_text.ok", "input_text", "positive", "http_dll",
+                              "POST", "/input/text", textOkReq, rTextOk.statusCode, rTextOk.body);
+
+            const std::string textBadReq = R"({"text":""})";
+            auto rTextBad = HttpCall(testPort, "POST", "/input/text", textBadReq, token);
+            ExportVectorEntry(j, "input_text.empty", "input_text", "rejection", "http_dll",
+                              "POST", "/input/text", textBadReq, rTextBad.statusCode, rTextBad.body);
+        }
+
+        // input_backspace: positive & rejection
+        {
+            const std::string bsOkReq = R"({"count":2})";
+            auto rBsOk = HttpCall(testPort, "POST", "/input/backspace", bsOkReq, token);
+            ExportVectorEntry(j, "input_backspace.ok", "input_backspace", "positive", "http_dll",
+                              "POST", "/input/backspace", bsOkReq, rBsOk.statusCode, rBsOk.body);
+
+            const std::string bsBadReq = R"({"count":-1})";
+            auto rBsBad = HttpCall(testPort, "POST", "/input/backspace", bsBadReq, token);
+            ExportVectorEntry(j, "input_backspace.negative", "input_backspace", "rejection", "http_dll",
+                              "POST", "/input/backspace", bsBadReq, rBsBad.statusCode, rBsBad.body);
+        }
+
+        // bound_graceful_exit: positive (dryRun) & rejections (pid mismatch, startTime mismatch)
+        {
+            const std::string exitOkReq = R"({"installDir":"C:\\mock","dryRun":true})";
+            auto rExitOk = HttpCall(testPort, "POST", "/lifecycle/exit", exitOkReq, token);
+            ExportVectorEntry(j, "bound_graceful_exit.ok", "bound_graceful_exit", "positive", "http_dll",
+                              "POST", "/lifecycle/exit", exitOkReq, rExitOk.statusCode, rExitOk.body);
+
+            const std::string exitBadPidReq = R"({"pid":99999999})";
+            auto rExitBadPid = HttpCall(testPort, "POST", "/lifecycle/exit", exitBadPidReq, token);
+            ExportVectorEntry(j, "bound_graceful_exit.pid_mismatch", "bound_graceful_exit", "rejection", "http_dll",
+                              "POST", "/lifecycle/exit", exitBadPidReq, rExitBadPid.statusCode, rExitBadPid.body);
+
+            const std::string exitBadStartReq = R"({"startTime":"1"})";
+            auto rExitBadStart = HttpCall(testPort, "POST", "/lifecycle/exit", exitBadStartReq, token);
+            ExportVectorEntry(j, "bound_graceful_exit.start_time_mismatch", "bound_graceful_exit", "rejection", "http_dll",
+                              "POST", "/lifecycle/exit", exitBadStartReq, rExitBadStart.statusCode, rExitBadStart.body);
+        }
+
+        // unity_ui_snapshot & ui_snapshot_seq: positive via real UiSnapshot::ToJson, rejection via real HTTP /ui/snapshot (no IL2CPP)
+        {
+            GakuAutoTools::UiSnapshot snapPos;
+            snapPos.runtimeReady = true;
+            snapPos.snapshotSeq = 8;
+            snapPos.ticks = 42;
+            snapPos.activeScene = "ExamScene";
+            snapPos.topScreen = "ExamScreenPresenter";
+            snapPos.screenWidth = 720;
+            snapPos.screenHeight = 1280;
+            snapPos.clientWidth = 540;
+            snapPos.clientHeight = 960;
+            snapPos.nodesVisited = 12;
+            snapPos.truncated = false;
+            GakuAutoTools::UiTextEntry te{};
+            te.kind = "tmp_text";
+            te.text = "TURN 9";
+            te.name = "TurnText";
+            te.path = "Canvas/TurnText";
+            te.rect = {10, 20, 100, 30, 60, 35, true};
+            snapPos.texts.push_back(te);
+            GakuAutoTools::UiButtonEntry be{};
+            be.kind = "button";
+            be.name = "EndTurnBtn";
+            be.path = "Canvas/EndTurnBtn";
+            be.label = "OK";
+            be.interactable = true;
+            be.rect = {200, 900, 140, 60, 270, 930, true};
+            snapPos.buttons.push_back(be);
+            const std::string snapPosJson = snapPos.ToJson(true);
+
+            ExportVectorEntry(j, "unity_ui_snapshot.ok", "unity_ui_snapshot", "positive", "ui_snapshot_to_json",
+                              "LOCAL", "UiSnapshot::ToJson(true)", "", 200, snapPosJson);
+            ExportVectorEntry(j, "ui_snapshot_seq.ok", "ui_snapshot_seq", "positive", "ui_snapshot_to_json",
+                              "LOCAL", "UiSnapshot::ToJson(true)", "", 200, snapPosJson);
+
+            auto rSnapHttp = HttpCall(testPort, "GET", "/ui/snapshot", "", token);
+            ExportVectorEntry(j, "unity_ui_snapshot.runtime_not_ready", "unity_ui_snapshot", "rejection", "http_dll",
+                              "GET", "/ui/snapshot", "", rSnapHttp.statusCode, rSnapHttp.body);
+            ExportVectorEntry(j, "ui_snapshot_seq.runtime_not_ready", "ui_snapshot_seq", "rejection", "http_dll",
+                              "GET", "/ui/snapshot", "", rSnapHttp.statusCode, rSnapHttp.body);
+        }
+
+        // r2_exam_direct: positive (runtime_model with score=0), rejection (unavailable), plus real /exam/probe
+        {
+            GakuAutoTools::UiSnapshot snapExamOk;
+            snapExamOk.runtimeReady = true;
+            snapExamOk.snapshotSeq = 8;
+            snapExamOk.ticks = 42;
+            snapExamOk.topScreen = "ExamScreenPresenter";
+            snapExamOk.examState.present = true;
+            snapExamOk.examState.available = true;
+            snapExamOk.examState.sourceKind = "runtime_model";
+            snapExamOk.examState.examInstanceId = "exam-0x1234";
+            snapExamOk.examState.stateSeq = 3;
+            snapExamOk.examState.remainingTurns = 9;
+            snapExamOk.examState.hp = 17;
+            snapExamOk.examState.score = 0;
+            snapExamOk.examState.stable = true;
+            snapExamOk.examState.occluded = false;
+            snapExamOk.examState.modalOpen = false;
+            snapExamOk.examState.actionReflected = true;
+            ExportVectorEntry(j, "r2_exam_direct.ok", "r2_exam_direct", "positive", "ui_snapshot_to_json",
+                              "LOCAL", "UiSnapshot::ToJson(false)", "", 200, snapExamOk.ToJson(false));
+
+            GakuAutoTools::UiSnapshot snapExamUnavail;
+            snapExamUnavail.runtimeReady = true;
+            snapExamUnavail.snapshotSeq = 7;
+            snapExamUnavail.topScreen = "ExamScreenPresenter";
+            snapExamUnavail.examState.present = true;
+            snapExamUnavail.examState.available = false;
+            snapExamUnavail.examState.sourceKind = "unavailable";
+            snapExamUnavail.examState.reason = "runtime_model_not_resolved";
+            ExportVectorEntry(j, "r2_exam_direct.unavailable", "r2_exam_direct", "rejection", "ui_snapshot_to_json",
+                              "LOCAL", "UiSnapshot::ToJson(false)", "", 200, snapExamUnavail.ToJson(false));
+
+            auto rExamProbe = HttpCall(testPort, "GET", "/exam/probe?depth=2", "", token);
+            ExportVectorEntry(j, "r2_exam_direct.probe_no_runtime", "r2_exam_direct", "rejection", "http_dll",
+                              "GET", "/exam/probe?depth=2", "", rExamProbe.statusCode, rExamProbe.body);
+        }
+
+        j.EndArray();
+
+        // Perf measurements: warmup 5 + perfRuns timed iterations
+        const int warmup = 5;
+        const int runs = perfRuns > 0 ? perfRuns : 20;
+
+        GakuAutoTools::UiSnapshot perfSnap;
+        perfSnap.runtimeReady = true;
+        perfSnap.snapshotSeq = 8;
+        perfSnap.ticks = 42;
+        perfSnap.topScreen = "ExamScreenPresenter";
+        perfSnap.examState.present = true;
+        perfSnap.examState.available = true;
+        perfSnap.examState.sourceKind = "runtime_model";
+        perfSnap.examState.examInstanceId = "exam-0x1234";
+        perfSnap.examState.stateSeq = 3;
+        perfSnap.examState.remainingTurns = 9;
+        perfSnap.examState.hp = 17;
+        perfSnap.examState.score = 0;
+        perfSnap.examState.stable = true;
+
+        for (int i = 0; i < warmup; ++i)
+        {
+            volatile size_t n = perfSnap.ToJson(false).size();
+            (void)n;
+        }
+        std::vector<double> snapUs;
+        snapUs.reserve(static_cast<size_t>(runs));
+        for (int i = 0; i < runs; ++i)
+        {
+            const auto t0 = Clock::now();
+            std::string s = perfSnap.ToJson(false);
+            const auto t1 = Clock::now();
+            (void)s;
+            snapUs.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+
+        for (int i = 0; i < warmup; ++i)
+        {
+            auto r = HttpCall(testPort, "GET", "/status", "", token);
+            (void)r;
+        }
+        std::vector<double> statusHttpUs;
+        statusHttpUs.reserve(static_cast<size_t>(runs));
+        for (int i = 0; i < runs; ++i)
+        {
+            const auto t0 = Clock::now();
+            auto r = HttpCall(testPort, "GET", "/status", "", token);
+            const auto t1 = Clock::now();
+            (void)r;
+            statusHttpUs.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+
+        j.Key("perf");
+        j.BeginObject();
+        j.KvInt("warmupRuns", warmup);
+        j.KvInt("measuredRuns", runs);
+        j.Key("uiSnapshotToJsonUs");
+        j.BeginArray();
+        for (double v : snapUs) j.Int(static_cast<int64_t>(v + 0.5));
+        j.EndArray();
+        j.Key("statusHttpLoopbackUs");
+        j.BeginArray();
+        for (double v : statusHttpUs) j.Int(static_cast<int64_t>(v + 0.5));
+        j.EndArray();
+        j.EndObject();
+
+        j.EndObject();
+        return j.Take();
+    }
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    std::string exportPath;
+    int perfRuns = 20;
+    for (int i = 1; i < argc; ++i)
+    {
+        if (std::strcmp(argv[i], "--export-vectors") == 0 && i + 1 < argc)
+        {
+            exportPath = argv[++i];
+        }
+        else if (std::strcmp(argv[i], "--perf-runs") == 0 && i + 1 < argc)
+        {
+            perfRuns = std::atoi(argv[++i]);
+        }
+    }
     WSADATA wsa{};
     assert(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
 
@@ -975,7 +1336,7 @@ int main()
     // IMPORTANT: Neither Activate() nor OnRuntimeReady() may acquire Present hook eagerly!
     {
         std::lock_guard<std::mutex> lock(g_mock.hookMutex);
-        assert(g_mock.hooks.size() == 9); // 3 VirtualInput + 6 WindowGuard (zero Present hook)
+        assert(g_mock.hooks.size() == 12); // 6 VirtualInput + 6 WindowGuard (zero Present hook)
     }
 
     // 1. Auth guard check
@@ -990,11 +1351,15 @@ int main()
 
     auto status = HttpCall(testPort, "GET", "/status", "", "secret-test-token");
     assert(status.statusCode == 200);
-    assert(status.body.find("\"toolCount\":9") != std::string::npos);
+    assert(status.body.find("\"toolCount\":12") != std::string::npos);
+    assert(status.body.find("\"textInputReady\":true") != std::string::npos);
+    assert(status.body.find("\"virtualInputReady\":true") != std::string::npos);
+    assert(status.body.find("\"pid\":") != std::string::npos);
+    assert(status.body.find("\"processStartTime\":") != std::string::npos);
     assert(status.body.find("\"hookInstalled\":false") != std::string::npos);
     std::printf("[PASS] HTTP /health, /status, auth & zero eager Present hook\n");
 
-    // 3. GET /tools lists the 7 base.* tools
+    // 3. GET /tools lists all 12 base.* tools
     auto tools0 = HttpCall(testPort, "GET", "/tools", "", "secret-test-token");
     assert(tools0.statusCode == 200);
     assert(tools0.body.find("\"base.status\"") != std::string::npos);
@@ -1004,6 +1369,9 @@ int main()
     assert(tools0.body.find("\"base.set_input_guard\"") != std::string::npos);
     assert(tools0.body.find("\"base.fit_window\"") != std::string::npos);
     assert(tools0.body.find("\"base.resize_window\"") != std::string::npos);
+    assert(tools0.body.find("\"base.input_text\"") != std::string::npos);
+    assert(tools0.body.find("\"base.input_backspace\"") != std::string::npos);
+    assert(tools0.body.find("\"base.graceful_exit\"") != std::string::npos);
     assert(tools0.body.find("\"executionThread\":\"main\"") != std::string::npos);
 
     // 4. Register dynamic plugin tools + test POST /call (main-thread + >16KB retry + base.tap)
@@ -1107,6 +1475,8 @@ int main()
             {
                 sawDown = true;
                 assert(m.spoofedCursor.x == expectedScreen.x && m.spoofedCursor.y == expectedScreen.y);
+                assert(m.spoofedForeground == g_mock.unityHwnd.load());
+                assert(m.spoofedWindowAtPoint == g_mock.unityHwnd.load());
                 assert((m.keyState & 0x8000) != 0);
                 assert((m.asyncKeyState & 0x8000) != 0);
             }
@@ -1114,12 +1484,47 @@ int main()
             {
                 sawUp = true;
                 assert(m.spoofedCursor.x == expectedScreen.x && m.spoofedCursor.y == expectedScreen.y);
+                assert(m.spoofedForeground == g_mock.unityHwnd.load());
+                assert(m.spoofedWindowAtPoint == g_mock.unityHwnd.load());
                 assert(m.keyState == 0);
             }
         }
         assert(sawDown && sawUp);
         g_mock.messages.clear();
     }
+
+    auto textRes = HttpCall(testPort, "POST", "/input/text", R"({"text":"Ab1"})", "secret-test-token");
+    assert(textRes.statusCode == 200);
+    auto bsRes = HttpCall(testPort, "POST", "/input/backspace", R"({"count":2})", "secret-test-token");
+    assert(bsRes.statusCode == 200);
+    Sleep(30);
+    {
+        std::lock_guard<std::mutex> lock(g_mock.msgMutex);
+        std::string typed;
+        int bsChar = 0;
+        int bsDown = 0;
+        for (const auto& m : g_mock.messages)
+        {
+            if (m.msg == WM_CHAR)
+            {
+                if (m.wParam == L'\b')
+                    ++bsChar;
+                else
+                    typed.push_back(static_cast<char>(m.wParam));
+            }
+            if (m.msg == WM_KEYDOWN && m.wParam == VK_BACK) ++bsDown;
+        }
+        assert(typed == "Ab1");
+        assert(bsDown == 2 && bsChar == 2);
+        g_mock.messages.clear();
+    }
+
+    auto badExit = HttpCall(testPort, "POST", "/lifecycle/exit", R"({"pid":99999999})", "secret-test-token");
+    assert(badExit.statusCode == 409);
+    auto dryExit = HttpCall(testPort, "POST", "/lifecycle/exit",
+        R"({"installDir":"C:\\mock","dryRun":true})", "secret-test-token");
+    assert(dryExit.statusCode == 200);
+    assert(dryExit.body.find("\"ok\":true") != std::string::npos);
 
     auto swipeRes = HttpCall(testPort, "POST", "/input/swipe",
         R"({"x1":100,"y1":500,"x2":100,"y2":200,"durationMs":80,"holdMs":80,"fps":60})", "secret-test-token");
@@ -1166,10 +1571,10 @@ int main()
     assert(frameAlias.headers.find("X-Frame-Source: screenshotmanager") != std::string::npos);
     assert(frameAlias.body == frameRaw.body);
 
-    // Still NO Present hook acquired while frame provider is active (3 VirtualInput + 6 WindowGuard)
+    // Still NO Present hook acquired while frame provider is active (6 VirtualInput + 6 WindowGuard)
     {
         std::lock_guard<std::mutex> lock(g_mock.hookMutex);
-        assert(g_mock.hooks.size() == 9);
+        assert(g_mock.hooks.size() == 12);
     }
 
     // 7. Unregister frame provider -> lazy self-owned Present hook acquired on /frame.raw
@@ -1179,8 +1584,8 @@ int main()
     assert(frameFallback.statusCode == 503);
     {
         std::lock_guard<std::mutex> lock(g_mock.hookMutex);
-        // Lazy Present hook was acquired (3 VirtualInput + 6 WindowGuard + 1 Present)
-        assert(g_mock.hooks.size() == 10);
+        // Lazy Present hook was acquired (6 VirtualInput + 6 WindowGuard + 1 Present)
+        assert(g_mock.hooks.size() == 13);
     }
     auto statusAfter = HttpCall(testPort, "GET", "/status", "", "secret-test-token");
     assert(statusAfter.statusCode == 200);
@@ -1257,6 +1662,56 @@ int main()
         SetEnvironmentVariableW(L"GAKU_AUTOTOOLS_MUTE", nullptr);
     }
     std::printf("[PASS] WindowGuard (taskbar fix + keep-bottom hooks), AudioMuteGuard & Config env flags\n");
+
+    // 7b. Structured examState serialization (unavailable and runtime_model) & windowMinimized status field
+    {
+        auto stAfter = HttpCall(testPort, "GET", "/status", "", "secret-test-token");
+        assert(stAfter.statusCode == 200);
+        assert(stAfter.body.find("\"windowMinimized\":false") != std::string::npos);
+
+        GakuAutoTools::UiSnapshot snapUnavail;
+        snapUnavail.runtimeReady = true;
+        snapUnavail.snapshotSeq = 7;
+        snapUnavail.topScreen = "ExamScreenPresenter";
+        snapUnavail.examState.present = true;
+        snapUnavail.examState.available = false;
+        snapUnavail.examState.sourceKind = "unavailable";
+        snapUnavail.examState.reason = "runtime_model_not_resolved";
+        const std::string j1 = snapUnavail.ToJson(false);
+        assert(j1.find("\"examState\":{\"available\":false,\"sourceKind\":\"unavailable\"") != std::string::npos);
+
+        GakuAutoTools::UiSnapshot snapOk;
+        snapOk.runtimeReady = true;
+        snapOk.snapshotSeq = 8;
+        snapOk.topScreen = "ExamScreenPresenter";
+        snapOk.examState.present = true;
+        snapOk.examState.available = true;
+        snapOk.examState.sourceKind = "runtime_model";
+        snapOk.examState.examInstanceId = "exam-0x1234";
+        snapOk.examState.stateSeq = 3;
+        snapOk.examState.remainingTurns = 9;
+        snapOk.examState.hp = 17;
+        snapOk.examState.score = 0;
+        snapOk.examState.stable = true;
+        const std::string j2 = snapOk.ToJson(false);
+        assert(j2.find("\"sourceKind\":\"runtime_model\"") != std::string::npos);
+        assert(j2.find("\"stateSeq\":3") != std::string::npos);
+        assert(j2.find("\"remainingTurns\":9") != std::string::npos);
+        assert(j2.find("\"hp\":17") != std::string::npos);
+        assert(j2.find("\"score\":0") != std::string::npos);
+    }
+
+    if (!exportPath.empty())
+    {
+        const std::string rawJson = RunVectorExportsAndPerf(testPort, "secret-test-token", perfRuns);
+        FILE* fp = nullptr;
+        fopen_s(&fp, exportPath.c_str(), "wb");
+        assert(fp != nullptr);
+        const size_t written = std::fwrite(rawJson.data(), 1, rawJson.size(), fp);
+        std::fclose(fp);
+        assert(written == rawJson.size());
+        std::printf("[PASS] Exported raw protocol vectors to %s (%zu bytes)\n", exportPath.c_str(), rawJson.size());
+    }
 
     // 8. Unregister owner removes dynamic plugin tools
     assert(g_mock.registry.unregisterOwner(g_mock.registry.context, "gakumotion") == GAKU_OK);

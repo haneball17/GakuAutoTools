@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -45,6 +46,28 @@
 namespace
 {
     using namespace GakuAutoTools;
+
+    std::string QueryProcessStartTimeString()
+    {
+        FILETIME ct{}, et{}, kt{}, ut{};
+        if (!GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt, &ut))
+            return {};
+        const uint64_t ft = (static_cast<uint64_t>(ct.dwHighDateTime) << 32) |
+                            static_cast<uint64_t>(ct.dwLowDateTime);
+        return ft > 0 ? std::to_string(ft) : std::string{};
+    }
+
+    std::string NormalizeDirForMatch(const std::string& raw)
+    {
+        if (raw.empty()) return {};
+        std::filesystem::path p(raw);
+        std::string norm = p.lexically_normal().string();
+        while (norm.size() > 3 && (norm.back() == '\\' || norm.back() == '/'))
+            norm.pop_back();
+        for (char& ch : norm)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return norm;
+    }
 
     struct PluginState
     {
@@ -132,21 +155,42 @@ namespace
     {
         int cw = 0, ch = 0;
         const bool hasWin = state.virtualInput.GetClientSize(cw, ch);
+        const std::string procStart = QueryProcessStartTimeString();
+        const bool vInputReady = hasWin && state.virtualInput.HooksInstalled();
+        const bool textReady = hasWin;
         Json::Builder j;
         j.BeginObject();
         j.KvBool("ok", true);
         j.KvString("plugin", "gaku.autotools");
         j.KvString("version", kPluginVersion);
         j.KvUInt("port", state.httpServer.BoundPort());
+        j.KvUInt("pid", static_cast<uint64_t>(GetCurrentProcessId()));
+        if (!procStart.empty()) j.KvString("processStartTime", procStart);
         j.KvBool("windowFound", hasWin);
         j.KvInt("clientWidth", cw);
         j.KvInt("clientHeight", ch);
         j.KvBool("runtimeReady", state.uiProbe.IsReady());
         j.KvBool("virtualInputHooks", state.virtualInput.HooksInstalled());
+        j.KvBool("virtualInputReady", vInputReady);
+        j.KvBool("textInputReady", textReady);
         j.KvBool("inputGuard", state.virtualInput.IsInputGuardEnabled());
         j.KvUInt("ticks", state.ticks.load(std::memory_order_relaxed));
         j.KvUInt("actorTicks", state.actorTicks.load(std::memory_order_relaxed));
         j.KvUInt("toolCount", state.toolRegistry.ToolCount());
+        {
+            j.Key("capabilities");
+            j.BeginArray();
+            j.String("present_capture");
+            j.String("unity_ui_snapshot");
+            j.String("virtual_input");
+            j.String("virtual_input_ready_signal");
+            j.String("input_text");
+            j.String("input_backspace");
+            j.String("bound_graceful_exit");
+            j.String("ui_snapshot_seq");
+            j.String("r2_exam_direct");
+            j.EndArray();
+        }
         {
             const std::string providerOwner = state.toolRegistry.FrameProviderOwner();
             j.Key("frameProvider");
@@ -169,10 +213,12 @@ namespace
                 std::snprintf(buf, sizeof(buf), "0x%llX", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(h)));
                 return std::string(buf);
             };
+            j.KvBool("windowMinimized", wsnap.unityMinimized);
             j.Key("windowGuard");
             j.BeginObject();
             j.KvBool("hooksInstalled", wsnap.hooksInstalled);
             j.KvBool("keepBottom", wsnap.keepBottom);
+            j.KvBool("unityMinimized", wsnap.unityMinimized);
             j.KvString("unityHwnd", hexHwnd(wsnap.unityHwnd));
             j.KvString("panelHwnd", hexHwnd(wsnap.panelHwnd));
             j.KvString("consoleHwnd", hexHwnd(wsnap.consoleHwnd));
@@ -426,6 +472,131 @@ namespace
         return j.Take();
     }
 
+    std::string ExecuteTypeText(PluginState& state, const GakuMotion::jsonlite::Value& body, int& outHttpStatus)
+    {
+        const auto* vText = body.Find("text");
+        if (!vText || !vText->IsString() || vText->stringValue.empty())
+        {
+            outHttpStatus = 400;
+            return MakeErr("Field 'text' (non-empty string) is required");
+        }
+        const bool activate = body.BoolPath("activate", false);
+        std::string err;
+        if (!state.virtualInput.TypeText(vText->stringValue, activate, err))
+        {
+            outHttpStatus = err.find("not allowed") != std::string::npos ? 400 : 503;
+            return MakeErr(err);
+        }
+        Json::Builder j;
+        j.BeginObject();
+        j.KvBool("ok", true);
+        j.KvUInt("length", static_cast<uint64_t>(vText->stringValue.size()));
+        j.EndObject();
+        outHttpStatus = 200;
+        return j.Take();
+    }
+
+    std::string ExecuteBackspace(PluginState& state, const GakuMotion::jsonlite::Value& body, int& outHttpStatus)
+    {
+        const int count = body.IntPath("count", 1);
+        if (count < 0)
+        {
+            outHttpStatus = 400;
+            return MakeErr("Field 'count' must be >= 0");
+        }
+        const bool activate = body.BoolPath("activate", false);
+        std::string err;
+        if (!state.virtualInput.Backspace(count, activate, err))
+        {
+            outHttpStatus = 503;
+            return MakeErr(err);
+        }
+        Json::Builder j;
+        j.BeginObject();
+        j.KvBool("ok", true);
+        j.KvInt("count", (std::min)(count, 64));
+        j.EndObject();
+        outHttpStatus = 200;
+        return j.Take();
+    }
+
+    std::string ExecuteGracefulExit(PluginState& state, const GakuMotion::jsonlite::Value& body, int& outHttpStatus)
+    {
+        const DWORD selfPid = GetCurrentProcessId();
+        if (const auto* vPid = body.Find("pid"); vPid && !vPid->IsNull())
+        {
+            if (!vPid->IsNumber() || vPid->AsInt(-1) != static_cast<int64_t>(selfPid))
+            {
+                outHttpStatus = 409;
+                return MakeErr("session_mismatch: pid mismatch");
+            }
+        }
+        const std::string wantStart = body.StringPath("startTime", "");
+        if (!wantStart.empty())
+        {
+            const std::string selfStart = QueryProcessStartTimeString();
+            if (selfStart.empty() || wantStart != selfStart)
+            {
+                outHttpStatus = 409;
+                return MakeErr("session_mismatch: startTime mismatch");
+            }
+        }
+        const std::string wantDir = body.StringPath("installDir", "");
+        if (!wantDir.empty() && state.runtime.gameRoot)
+        {
+            std::string gameRootUtf8;
+            if (GakuPaths::ToUtf8(state.runtime.gameRoot, gameRootUtf8) && !gameRootUtf8.empty())
+            {
+                if (NormalizeDirForMatch(wantDir) != NormalizeDirForMatch(gameRootUtf8))
+                {
+                    outHttpStatus = 409;
+                    return MakeErr("session_mismatch: installDir mismatch");
+                }
+            }
+        }
+
+        std::vector<HWND> hwnds;
+        if (HWND mainWin = state.virtualInput.FindUnityWindow())
+            hwnds.push_back(mainWin);
+
+        struct EnumCtx
+        {
+            DWORD pid;
+            std::vector<HWND>* list;
+        } ctx{selfPid, &hwnds};
+
+        EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<EnumCtx*>(lp);
+            DWORD winPid = 0;
+            GetWindowThreadProcessId(hwnd, &winPid);
+            if (winPid == c->pid && GetWindow(hwnd, GW_OWNER) == nullptr)
+            {
+                if (std::find(c->list->begin(), c->list->end(), hwnd) == c->list->end())
+                    c->list->push_back(hwnd);
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ctx));
+
+        int posted = 0;
+        const bool skipPostForTest = body.BoolPath("dryRun", false);
+        for (HWND hwnd : hwnds)
+        {
+            if (!skipPostForTest && IsWindow(hwnd))
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            ++posted;
+        }
+
+        Json::Builder j;
+        j.BeginObject();
+        j.KvBool("ok", true);
+        j.KvUInt("pid", static_cast<uint64_t>(selfPid));
+        j.KvInt("postedWindows", posted);
+        j.KvBool("closing", !skipPostForTest);
+        j.EndObject();
+        outHttpStatus = 200;
+        return j.Take();
+    }
+
     GakuStatus InvokeBaseTool(PluginState* state,
                               const char* argsJson,
                               uint32_t responseCapacity,
@@ -462,7 +633,8 @@ namespace
             const bool includeButtons = args.BoolPath("includeButtons", true);
             int cw = 0, ch = 0;
             state->virtualInput.GetClientSize(cw, ch);
-            const UiSnapshot snap = state->uiProbe.CaptureSnapshot(cw, ch, filter);
+            UiSnapshot snap = state->uiProbe.CaptureSnapshot(cw, ch, filter);
+            snap.ticks = state->ticks.load(std::memory_order_relaxed);
             outJson = snap.ToJson(includeButtons);
             break;
         }
@@ -487,6 +659,15 @@ namespace
         case 8: // base.set_mute
             outJson = ExecuteAudioMute(*state, args, httpStatus);
             break;
+        case 9: // base.input_text
+            outJson = ExecuteTypeText(*state, args, httpStatus);
+            break;
+        case 10: // base.input_backspace
+            outJson = ExecuteBackspace(*state, args, httpStatus);
+            break;
+        case 11: // base.graceful_exit
+            outJson = ExecuteGracefulExit(*state, args, httpStatus);
+            break;
         default:
             return GAKU_E_INVALID_ARGUMENT;
         }
@@ -494,6 +675,7 @@ namespace
         const GakuStatus writeSt = WriteToolResultBuffer(outJson, responseCapacity, responseJson, requiredBytes);
         if (writeSt != GAKU_OK) return writeSt;
         if (httpStatus == 400) return GAKU_E_INVALID_ARGUMENT;
+        if (httpStatus == 409) return GAKU_E_CONFLICT;
         if (httpStatus == 503) return GAKU_E_UNAVAILABLE;
         return GAKU_OK;
     }
@@ -533,6 +715,18 @@ namespace
     GakuStatus ToolBaseSetMute(void* ud, const char* a, uint32_t c, char* r, uint32_t* req)
     {
         return InvokeBaseTool(static_cast<PluginState*>(ud), a, c, r, req, 8);
+    }
+    GakuStatus ToolBaseInputText(void* ud, const char* a, uint32_t c, char* r, uint32_t* req)
+    {
+        return InvokeBaseTool(static_cast<PluginState*>(ud), a, c, r, req, 9);
+    }
+    GakuStatus ToolBaseInputBackspace(void* ud, const char* a, uint32_t c, char* r, uint32_t* req)
+    {
+        return InvokeBaseTool(static_cast<PluginState*>(ud), a, c, r, req, 10);
+    }
+    GakuStatus ToolBaseGracefulExit(void* ud, const char* a, uint32_t c, char* r, uint32_t* req)
+    {
+        return InvokeBaseTool(static_cast<PluginState*>(ud), a, c, r, req, 11);
     }
 
     void RegisterBaseTools(PluginState& state)
@@ -608,6 +802,27 @@ namespace
                 R"({"type":"object","properties":{"muted":{"type":"boolean"}},"required":["muted"]})",
                 GAKU_AUTOTOOLS_THREAD_ANY,
                 &ToolBaseSetMute
+            },
+            {
+                "base.input_text",
+                "Send UTF-8 text characters cleanly to the focused Unity input field without stealing foreground focus.",
+                R"({"type":"object","properties":{"text":{"type":"string"},"activate":{"type":"boolean","default":false}},"required":["text"]})",
+                GAKU_AUTOTOOLS_THREAD_ANY,
+                &ToolBaseInputText
+            },
+            {
+                "base.input_backspace",
+                "Send Backspace key presses to the Unity window.",
+                R"({"type":"object","properties":{"count":{"type":"integer","default":1},"activate":{"type":"boolean","default":false}}})",
+                GAKU_AUTOTOOLS_THREAD_ANY,
+                &ToolBaseInputBackspace
+            },
+            {
+                "base.graceful_exit",
+                "Gracefully close the bound game process via WM_CLOSE after verifying PID, startTime, and installDir.",
+                R"({"type":"object","properties":{"pid":{"type":"integer"},"startTime":{"type":"string"},"installDir":{"type":"string"},"dryRun":{"type":"boolean","default":false}}})",
+                GAKU_AUTOTOOLS_THREAD_ANY,
+                &ToolBaseGracefulExit
             },
         };
 
@@ -701,6 +916,21 @@ namespace
             return HttpResponse::Json(httpStatus, std::move(respJson));
         }
 
+        if (req.method == "GET" && req.path == "/exam/probe")
+        {
+            if (!state.config.enableUiProbe)
+                return HttpResponse::Json(503, MakeErr("UI probe disabled by configuration"));
+            const int depth = std::clamp(std::atoi(QueryParam(req.query, "depth", "3").c_str()), 1, 4);
+            auto outJson = std::make_shared<std::string>();
+            std::string mtErr;
+            const bool ran = RunOnMainThread(state.mainThread, state.shuttingDown, 4000, [&state, outJson, depth]() {
+                *outJson = state.uiProbe.DumpTopScreenModelDiag(depth);
+            }, mtErr);
+            if (!ran)
+                return HttpResponse::Json(503, MakeErr(mtErr));
+            return HttpResponse::Json(200, *outJson);
+        }
+
         if (req.method == "GET" && req.path == "/ui/snapshot")
         {
             if (!state.config.enableUiProbe)
@@ -732,10 +962,12 @@ namespace
             ctx->filter = filter;
 
             std::string mtErr;
-            const bool ran = RunOnMainThread(state.mainThread, state.shuttingDown, timeoutMs, [ctx]() {
+            const uint64_t snapTicks = state.ticks.load(std::memory_order_relaxed);
+            const bool ran = RunOnMainThread(state.mainThread, state.shuttingDown, timeoutMs, [ctx, snapTicks]() {
                 if (ctx->shuttingDown && ctx->shuttingDown->load(std::memory_order_acquire))
                     return;
                 ctx->snap = ctx->probe->CaptureSnapshot(ctx->cw, ctx->ch, ctx->filter);
+                ctx->snap.ticks = snapTicks;
             }, mtErr);
             if (!ran)
                 return HttpResponse::Json(503, MakeErr(mtErr));
@@ -775,6 +1007,42 @@ namespace
 
             int httpStatus = 200;
             std::string json = ExecuteSetInputGuard(state, body, httpStatus);
+            return HttpResponse::Json(httpStatus, std::move(json));
+        }
+
+        if (req.method == "POST" && req.path == "/input/text")
+        {
+            GakuMotion::jsonlite::Value body;
+            std::string parseErr;
+            if (!ParseJsonObjectBody(req.body, body, parseErr))
+                return HttpResponse::Json(400, MakeErr(parseErr));
+
+            int httpStatus = 200;
+            std::string json = ExecuteTypeText(state, body, httpStatus);
+            return HttpResponse::Json(httpStatus, std::move(json));
+        }
+
+        if (req.method == "POST" && req.path == "/input/backspace")
+        {
+            GakuMotion::jsonlite::Value body;
+            std::string parseErr;
+            if (!ParseJsonObjectBody(req.body, body, parseErr))
+                return HttpResponse::Json(400, MakeErr(parseErr));
+
+            int httpStatus = 200;
+            std::string json = ExecuteBackspace(state, body, httpStatus);
+            return HttpResponse::Json(httpStatus, std::move(json));
+        }
+
+        if (req.method == "POST" && req.path == "/lifecycle/exit")
+        {
+            GakuMotion::jsonlite::Value body;
+            std::string parseErr;
+            if (!ParseJsonObjectBody(req.body, body, parseErr))
+                return HttpResponse::Json(400, MakeErr(parseErr));
+
+            int httpStatus = 200;
+            std::string json = ExecuteGracefulExit(state, body, httpStatus);
             return HttpResponse::Json(httpStatus, std::move(json));
         }
 
@@ -835,6 +1103,12 @@ namespace
             }
             else
             {
+                const WindowGuardSnapshot wsnap = state.windowGuard.Snapshot();
+                if (wsnap.unityMinimized)
+                    return HttpResponse::Json(503, MakeErr("Unity window is minimized"));
+                int cw = 0, ch = 0;
+                if (!state.virtualInput.GetClientSize(cw, ch) || cw <= 0 || ch <= 0)
+                    return HttpResponse::Json(503, MakeErr("Invalid Unity client rect"));
                 if (!state.presentCapture.CaptureBgr24(reqW, reqH, bgr, outW, outH, unityFrame, err))
                     return HttpResponse::Json(503, MakeErr(err));
                 source = "present";
