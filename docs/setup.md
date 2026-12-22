@@ -25,6 +25,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Target Runtime -D
 
 When `-Target All` or `-Target Tests` runs standalone without sibling checkouts (`GakuLoader`, `GakuMotion`, `ScreenshotManager`), `tools/check_contract_headers.ps1` cleanly skips missing sibling directories while validating DLL exports (`GakuPlugin_Query`, `GakuPlugin_QueryMetadata`).
 
+For acceptance, check out the three SDK repositories at the revisions in
+[Windows validation](../.github/workflows/windows-validation.yml). The Loader
+headers target version 1.2.0. Require all 15 headers and zero skipped groups.
+
+```powershell
+.\tools\check_contract_headers.ps1 -RequireAll `
+    -LoaderIncludeRoot contracts/loader/include `
+    -MotionIncludeRoot contracts/motion/include `
+    -ScreenshotIncludeRoot contracts/screenshot/include
+```
+
 ---
 
 ## 3. Native Plugin Configuration

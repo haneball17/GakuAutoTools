@@ -12,10 +12,44 @@ jobs:
   native-and-python:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: Gaku-Mod-Tools/GakuLoader-API
+          ref: 3ebfd3715a6e17a4f1eb6bb6ce58f21797721378
+          sparse-checkout: include
+          path: contracts/loader
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: crested-ezios/GakuMotion
+          ref: 94251a6b7b5a6c8360d2cfe6491813f58bddd58a
+          sparse-checkout: include
+          path: contracts/motion
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: crested-ezios/ScreenshotManager
+          ref: 848fff2a9162bbee20cadd0d81a0dde7950c3c7b
+          sparse-checkout: include
+          path: contracts/screenshot
+          persist-credentials: false
+
+      - name: Verify all contract headers and rejection cases
+        shell: powershell
+        run: >
+          .\tests\test_contract_headers.ps1
+          -LoaderIncludeRoot contracts/loader/include
+          -MotionIncludeRoot contracts/motion/include
+          -ScreenshotIncludeRoot contracts/screenshot/include
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.12'
 
@@ -31,6 +65,7 @@ jobs:
         shell: powershell
         env:
           PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
         run: |
           python python\flow_runner.py list --json
           python python\flow_runner.py run title_to_home --dry-run --json

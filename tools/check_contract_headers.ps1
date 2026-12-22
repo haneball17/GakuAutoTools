@@ -5,7 +5,7 @@
 #
 # tools/check_contract_headers.ps1 -- verify SHA256 parity of vendored SDK
 # contract headers against sibling GakuLoader-API/GakuLoader, GakuMotion, and
-# ScreenshotManager checkouts. Missing sibling checkouts are skipped cleanly.
+# ScreenshotManager checkouts. Use -RequireAll for acceptance runs.
 #
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\check_contract_headers.ps1
@@ -15,7 +15,8 @@ param(
     [string]$RepoRoot = '',
     [string]$LoaderIncludeRoot = '',
     [string]$MotionIncludeRoot = '',
-    [string]$ScreenshotIncludeRoot = ''
+    [string]$ScreenshotIncludeRoot = '',
+    [switch]$RequireAll
 )
 
 $ErrorActionPreference = 'Stop'
@@ -108,8 +109,13 @@ foreach ($group in $groups) {
     $root = $group.Root
     Write-Host ("{0,-17}: {1}" -f $name, $root)
     if (-not (Test-Path -LiteralPath $root -PathType Container)) {
-        Write-Host ("  SKIP: {0} include directory not found." -f $name) -ForegroundColor Yellow
-        $skipped++
+        if ($RequireAll) {
+            Write-Host ("  MISSING: {0} include directory not found." -f $name) -ForegroundColor Red
+            $failures++
+        } else {
+            Write-Host ("  SKIP: {0} include directory not found." -f $name) -ForegroundColor Yellow
+            $skipped++
+        }
         continue
     }
 
@@ -126,8 +132,19 @@ foreach ($group in $groups) {
             $failures++
             continue
         }
+        $source = Get-Item -LiteralPath $theirs
+        if ($RequireAll -and $source.FullName -eq (Get-Item -LiteralPath $mine).FullName) {
+            Write-Host ("  {0} must be independent of the vendored header." -f $theirs) -ForegroundColor Red
+            $failures++
+            continue
+        }
+        if ($source.Length -eq 0) {
+            Write-Host ("  EMPTY: {0}" -f $header) -ForegroundColor Red
+            $failures++
+            continue
+        }
         $left = Get-NormalizedHeaderHash $mine
-        $right = Get-NormalizedHeaderHash $theirs
+        $right = Get-NormalizedHeaderHash $source.FullName
         if ($left -ne $right) {
             Write-Host ("  DRIFT: {0}" -f $header) -ForegroundColor Red
             Write-Host ("    GakuAutoTools include\{0}  {1}" -f $header, $left)

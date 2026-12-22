@@ -27,6 +27,7 @@ namespace GakuAutoTools
     {
         bool hooksInstalled{false};
         bool keepBottom{false};
+        bool unityMinimized{false};
         HWND unityHwnd{nullptr};
         HWND panelHwnd{nullptr};
         HWND consoleHwnd{nullptr};
@@ -200,7 +201,7 @@ namespace GakuAutoTools
                 {
                     forceShellRefresh_.store(true, std::memory_order_release);
                 }
-                if (keepBottom_.load(std::memory_order_acquire) && visible && !prevVis)
+                if (keepBottom_.load(std::memory_order_acquire) && visible && !prevVis && !IsIconic(unity))
                 {
                     PushSingleWindowToBottom(unity, false);
                     RequestSendAllToBottomAsync(true);
@@ -293,6 +294,7 @@ namespace GakuAutoTools
             snap.hooksInstalled = hooksInstalled_;
             snap.keepBottom = keepBottom_.load(std::memory_order_acquire);
             snap.unityHwnd = FindUnityWindow();
+            snap.unityMinimized = snap.unityHwnd && IsWindow(snap.unityHwnd) && (IsIconic(snap.unityHwnd) != FALSE);
             snap.panelHwnd = FindPanelWindow();
             snap.consoleHwnd = FindConsoleWindow();
             snap.styleEnsureCount = styleEnsureCount_.load(std::memory_order_relaxed);
@@ -737,7 +739,7 @@ namespace GakuAutoTools
                 }
                 forceShellRefresh_.store(false, std::memory_order_release);
 
-                if (keepBottom_.load(std::memory_order_acquire) && (unity != prevUnity || !prevVis))
+                if (keepBottom_.load(std::memory_order_acquire) && (unity != prevUnity || !prevVis) && !IsIconic(unity))
                 {
                     PushSingleWindowToBottom(unity, true);
                 }

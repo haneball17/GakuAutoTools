@@ -64,7 +64,11 @@ namespace GakuAutoTools
             void* pGetCursorPos = reinterpret_cast<void*>(GetProcAddress(user32, "GetCursorPos"));
             void* pGetKeyState = reinterpret_cast<void*>(GetProcAddress(user32, "GetKeyState"));
             void* pGetAsyncKeyState = reinterpret_cast<void*>(GetProcAddress(user32, "GetAsyncKeyState"));
-            if (!pGetCursorPos || !pGetKeyState || !pGetAsyncKeyState)
+            void* pGetMessagePos = reinterpret_cast<void*>(GetProcAddress(user32, "GetMessagePos"));
+            void* pGetForegroundWindow = reinterpret_cast<void*>(GetProcAddress(user32, "GetForegroundWindow"));
+            void* pWindowFromPoint = reinterpret_cast<void*>(GetProcAddress(user32, "WindowFromPoint"));
+            if (!pGetCursorPos || !pGetKeyState || !pGetAsyncKeyState ||
+                !pGetMessagePos || !pGetForegroundWindow || !pWindowFromPoint)
             {
                 outError = "Failed to resolve user32 input APIs";
                 return false;
@@ -72,18 +76,25 @@ namespace GakuAutoTools
 
             s_instance_.store(this, std::memory_order_release);
 
-            const GakuHookRequest requests[3] = {
+            const GakuHookRequest requests[6] = {
                 {pGetCursorPos, reinterpret_cast<void*>(&DetourGetCursorPos), reinterpret_cast<void**>(&s_origGetCursorPos_)},
                 {pGetKeyState, reinterpret_cast<void*>(&DetourGetKeyState), reinterpret_cast<void**>(&s_origGetKeyState_)},
                 {pGetAsyncKeyState, reinterpret_cast<void*>(&DetourGetAsyncKeyState), reinterpret_cast<void**>(&s_origGetAsyncKeyState_)},
+                {pGetMessagePos, reinterpret_cast<void*>(&DetourGetMessagePos), reinterpret_cast<void**>(&s_origGetMessagePos_)},
+                {pGetForegroundWindow, reinterpret_cast<void*>(&DetourGetForegroundWindow), reinterpret_cast<void**>(&s_origGetForegroundWindow_)},
+                {pWindowFromPoint, reinterpret_cast<void*>(&DetourWindowFromPoint), reinterpret_cast<void**>(&s_origWindowFromPoint_)},
             };
 
-            const GakuStatus st = hooks_.acquireBatch(hooks_.context, 3, requests);
-            if (st != GAKU_OK || !s_origGetCursorPos_ || !s_origGetKeyState_ || !s_origGetAsyncKeyState_)
+            const GakuStatus st = hooks_.acquireBatch(hooks_.context, 6, requests);
+            if (st != GAKU_OK || !s_origGetCursorPos_ || !s_origGetKeyState_ || !s_origGetAsyncKeyState_ ||
+                !s_origGetMessagePos_ || !s_origGetForegroundWindow_ || !s_origWindowFromPoint_)
             {
                 s_origGetCursorPos_ = nullptr;
                 s_origGetKeyState_ = nullptr;
                 s_origGetAsyncKeyState_ = nullptr;
+                s_origGetMessagePos_ = nullptr;
+                s_origGetForegroundWindow_ = nullptr;
+                s_origWindowFromPoint_ = nullptr;
                 if (s_instance_.load(std::memory_order_acquire) == this)
                     s_instance_.store(nullptr, std::memory_order_release);
                 outError = "hooks.acquireBatch failed with status=" + std::to_string(st);
@@ -93,6 +104,9 @@ namespace GakuAutoTools
             targetGetCursorPos_ = pGetCursorPos;
             targetGetKeyState_ = pGetKeyState;
             targetGetAsyncKeyState_ = pGetAsyncKeyState;
+            targetGetMessagePos_ = pGetMessagePos;
+            targetGetForegroundWindow_ = pGetForegroundWindow;
+            targetWindowFromPoint_ = pWindowFromPoint;
             hooksInstalled_ = true;
             return true;
         }
@@ -104,6 +118,9 @@ namespace GakuAutoTools
 
             if (hooksInstalled_ && hooks_.release && hooks_.context)
             {
+                if (targetWindowFromPoint_) hooks_.release(hooks_.context, targetWindowFromPoint_);
+                if (targetGetForegroundWindow_) hooks_.release(hooks_.context, targetGetForegroundWindow_);
+                if (targetGetMessagePos_) hooks_.release(hooks_.context, targetGetMessagePos_);
                 if (targetGetAsyncKeyState_) hooks_.release(hooks_.context, targetGetAsyncKeyState_);
                 if (targetGetKeyState_) hooks_.release(hooks_.context, targetGetKeyState_);
                 if (targetGetCursorPos_) hooks_.release(hooks_.context, targetGetCursorPos_);
@@ -112,9 +129,15 @@ namespace GakuAutoTools
             targetGetCursorPos_ = nullptr;
             targetGetKeyState_ = nullptr;
             targetGetAsyncKeyState_ = nullptr;
+            targetGetMessagePos_ = nullptr;
+            targetGetForegroundWindow_ = nullptr;
+            targetWindowFromPoint_ = nullptr;
             s_origGetCursorPos_ = nullptr;
             s_origGetKeyState_ = nullptr;
             s_origGetAsyncKeyState_ = nullptr;
+            s_origGetMessagePos_ = nullptr;
+            s_origGetForegroundWindow_ = nullptr;
+            s_origWindowFromPoint_ = nullptr;
             if (s_instance_.load(std::memory_order_acquire) == this)
                 s_instance_.store(nullptr, std::memory_order_release);
         }
@@ -314,29 +337,27 @@ namespace GakuAutoTools
             const int clampedHold = std::clamp(holdMs, 10, 5000);
 
             SpoofScope scope(*this);
-            SetSpoofState(screenPt, false, true);
+            SetSpoofState(screenPt, false, true, hwnd);
 
-            if (activate)
-            {
-                PostMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
-                PostMessageW(hwnd, WM_SETFOCUS, 0, 0);
-            }
-
+            PostMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
+            PostMessageW(hwnd, WM_SETFOCUS, 0, 0);
+            PostMessageW(hwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
             PostMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(cx, cy));
-            Sleep(12);
+            Sleep(25);
 
-            SetSpoofState(screenPt, true, true);
+            SetSpoofState(screenPt, true, true, hwnd);
             PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(cx, cy));
             Sleep(clampedHold);
 
-            SetSpoofState(screenPt, false, true);
+            SetSpoofState(screenPt, false, true, hwnd);
             PostMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(cx, cy));
-            Sleep(16);
+            Sleep(45);
             return true;
         }
 
         bool Swipe(int x1, int y1, int x2, int y2, int durationMs, int holdMs, int fps, bool activate, std::string& outError)
         {
+            (void)activate;
             outError.clear();
             std::lock_guard<std::mutex> lock(gestureMutex_);
 
@@ -375,18 +396,15 @@ namespace GakuAutoTools
             }
 
             SpoofScope scope(*this);
-            SetSpoofState(startScreen, false, true);
+            SetSpoofState(startScreen, false, true, hwnd);
 
-            if (activate)
-            {
-                PostMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
-                PostMessageW(hwnd, WM_SETFOCUS, 0, 0);
-            }
-
+            PostMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
+            PostMessageW(hwnd, WM_SETFOCUS, 0, 0);
+            PostMessageW(hwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
             PostMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(sx, sy));
-            Sleep(12);
+            Sleep(25);
 
-            SetSpoofState(startScreen, true, true);
+            SetSpoofState(startScreen, true, true, hwnd);
             PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(sx, sy));
 
             for (int i = 1; i <= steps; ++i)
@@ -396,7 +414,7 @@ namespace GakuAutoTools
                 const int iy = static_cast<int>(std::lround(sy + (ey - sy) * t));
                 POINT stepScreen{ix, iy};
                 ClientToScreen(hwnd, &stepScreen);
-                SetSpoofState(stepScreen, true, true);
+                SetSpoofState(stepScreen, true, true, hwnd);
                 PostMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(ix, iy));
                 Sleep(stepSleepMs);
             }
@@ -405,7 +423,7 @@ namespace GakuAutoTools
             {
                 POINT endScreen{ex, ey};
                 ClientToScreen(hwnd, &endScreen);
-                SetSpoofState(endScreen, true, true);
+                SetSpoofState(endScreen, true, true, hwnd);
                 const int holdStepMs = (std::max)(1, 1000 / clampedFps);
                 const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(clampedHold);
                 while (GetTickCount64() < deadline)
@@ -418,9 +436,102 @@ namespace GakuAutoTools
 
             POINT endScreen{ex, ey};
             ClientToScreen(hwnd, &endScreen);
-            SetSpoofState(endScreen, false, true);
+            SetSpoofState(endScreen, false, true, hwnd);
             PostMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(ex, ey));
-            Sleep(16);
+            Sleep(45);
+            return true;
+        }
+
+        bool TypeText(const std::string& utf8Text, bool activate, std::string& outError)
+        {
+            (void)activate;
+            outError.clear();
+            if (utf8Text.empty())
+            {
+                outError = "Field 'text' must be non-empty";
+                return false;
+            }
+            const int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8Text.data(),
+                                                 static_cast<int>(utf8Text.size()), nullptr, 0);
+            if (wlen <= 0)
+            {
+                outError = "Invalid UTF-8 text";
+                return false;
+            }
+            std::wstring wide(static_cast<size_t>(wlen), L'\0');
+            if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8Text.data(),
+                                    static_cast<int>(utf8Text.size()), wide.data(), wlen) <= 0)
+            {
+                outError = "Failed to decode UTF-8 text";
+                return false;
+            }
+            for (wchar_t ch : wide)
+            {
+                if (ch < 0x20 || ch == 0x7F)
+                {
+                    outError = "Control characters are not allowed in text input";
+                    return false;
+                }
+            }
+
+            std::lock_guard<std::mutex> lock(gestureMutex_);
+            HWND hwnd = FindUnityWindow();
+            if (!hwnd)
+            {
+                outError = "Unity window not found";
+                return false;
+            }
+
+            POINT cur{spoofScreenX_.load(std::memory_order_relaxed), spoofScreenY_.load(std::memory_order_relaxed)};
+            SpoofScope scope(*this);
+            SetSpoofState(cur, false, true, hwnd);
+            PostMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
+            PostMessageW(hwnd, WM_SETFOCUS, 0, 0);
+            Sleep(12);
+
+            for (wchar_t ch : wide)
+            {
+                PostMessageW(hwnd, WM_CHAR, static_cast<WPARAM>(ch), 1);
+                Sleep(8);
+            }
+            Sleep(25);
+            return true;
+        }
+
+        bool Backspace(int count, bool activate, std::string& outError)
+        {
+            (void)activate;
+            outError.clear();
+            if (count <= 0)
+                return true;
+            const int clamped = (std::min)(count, 64);
+
+            std::lock_guard<std::mutex> lock(gestureMutex_);
+            HWND hwnd = FindUnityWindow();
+            if (!hwnd)
+            {
+                outError = "Unity window not found";
+                return false;
+            }
+
+            POINT cur{spoofScreenX_.load(std::memory_order_relaxed), spoofScreenY_.load(std::memory_order_relaxed)};
+            SpoofScope scope(*this);
+            SetSpoofState(cur, false, true, hwnd);
+            PostMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
+            PostMessageW(hwnd, WM_SETFOCUS, 0, 0);
+            Sleep(12);
+
+            const UINT scan = MapVirtualKeyW(VK_BACK, MAPVK_VK_TO_VSC);
+            const LPARAM downLp = static_cast<LPARAM>(1u | ((scan & 0xFFu) << 16));
+            const LPARAM upLp = static_cast<LPARAM>(1u | ((scan & 0xFFu) << 16) | (1u << 30) | (1u << 31));
+            for (int i = 0; i < clamped; ++i)
+            {
+                PostMessageW(hwnd, WM_KEYDOWN, VK_BACK, downLp);
+                Sleep(6);
+                PostMessageW(hwnd, WM_KEYUP, VK_BACK, upLp);
+                Sleep(8);
+            }
+            Sleep(25);
             return true;
         }
 
@@ -432,11 +543,13 @@ namespace GakuAutoTools
             ~SpoofScope() { owner.ClearSpoof(); }
         };
 
-        void SetSpoofState(POINT screenPt, bool leftDown, bool active) noexcept
+        void SetSpoofState(POINT screenPt, bool leftDown, bool active, HWND targetHwnd = nullptr) noexcept
         {
             spoofScreenX_.store(screenPt.x, std::memory_order_relaxed);
             spoofScreenY_.store(screenPt.y, std::memory_order_relaxed);
             spoofLeftDown_.store(leftDown, std::memory_order_relaxed);
+            if (targetHwnd)
+                spoofWindow_.store(targetHwnd, std::memory_order_relaxed);
             spoofActive_.store(active, std::memory_order_release);
         }
 
@@ -444,6 +557,7 @@ namespace GakuAutoTools
         {
             spoofActive_.store(false, std::memory_order_release);
             spoofLeftDown_.store(false, std::memory_order_release);
+            spoofWindow_.store(nullptr, std::memory_order_release);
         }
 
         bool IsUnityThread() const noexcept
@@ -467,6 +581,40 @@ namespace GakuAutoTools
                 return TRUE;
             }
             return s_origGetCursorPos_ ? s_origGetCursorPos_(lpPoint) : ::GetCursorPos(lpPoint);
+        }
+
+        static DWORD WINAPI DetourGetMessagePos()
+        {
+            VirtualInput* self = s_instance_.load(std::memory_order_acquire);
+            if (self && self->IsUnityThread() && self->spoofActive_.load(std::memory_order_acquire))
+            {
+                const int x = static_cast<int>(self->spoofScreenX_.load(std::memory_order_relaxed));
+                const int y = static_cast<int>(self->spoofScreenY_.load(std::memory_order_relaxed));
+                return static_cast<DWORD>(MAKELONG(static_cast<SHORT>(x), static_cast<SHORT>(y)));
+            }
+            return s_origGetMessagePos_ ? s_origGetMessagePos_() : ::GetMessagePos();
+        }
+
+        static HWND WINAPI DetourGetForegroundWindow()
+        {
+            VirtualInput* self = s_instance_.load(std::memory_order_acquire);
+            if (self && self->IsUnityThread() && self->spoofActive_.load(std::memory_order_acquire))
+            {
+                if (HWND w = self->spoofWindow_.load(std::memory_order_acquire))
+                    return w;
+            }
+            return s_origGetForegroundWindow_ ? s_origGetForegroundWindow_() : ::GetForegroundWindow();
+        }
+
+        static HWND WINAPI DetourWindowFromPoint(POINT pt)
+        {
+            VirtualInput* self = s_instance_.load(std::memory_order_acquire);
+            if (self && self->IsUnityThread() && self->spoofActive_.load(std::memory_order_acquire))
+            {
+                if (HWND w = self->spoofWindow_.load(std::memory_order_acquire))
+                    return w;
+            }
+            return s_origWindowFromPoint_ ? s_origWindowFromPoint_(pt) : ::WindowFromPoint(pt);
         }
 
         static SHORT WINAPI DetourGetKeyState(int vKey)
@@ -498,17 +646,26 @@ namespace GakuAutoTools
         using GetCursorPosFn = BOOL(WINAPI*)(LPPOINT);
         using GetKeyStateFn = SHORT(WINAPI*)(int);
         using GetAsyncKeyStateFn = SHORT(WINAPI*)(int);
+        using GetMessagePosFn = DWORD(WINAPI*)();
+        using GetHwndNoArgFn = HWND(WINAPI*)();
+        using WindowFromPointFn = HWND(WINAPI*)(POINT);
 
         inline static std::atomic<VirtualInput*> s_instance_{nullptr};
         inline static GetCursorPosFn s_origGetCursorPos_{nullptr};
         inline static GetKeyStateFn s_origGetKeyState_{nullptr};
         inline static GetAsyncKeyStateFn s_origGetAsyncKeyState_{nullptr};
+        inline static GetMessagePosFn s_origGetMessagePos_{nullptr};
+        inline static GetHwndNoArgFn s_origGetForegroundWindow_{nullptr};
+        inline static WindowFromPointFn s_origWindowFromPoint_{nullptr};
 
         GakuHookService hooks_{};
         bool hooksInstalled_{false};
         void* targetGetCursorPos_{nullptr};
         void* targetGetKeyState_{nullptr};
         void* targetGetAsyncKeyState_{nullptr};
+        void* targetGetMessagePos_{nullptr};
+        void* targetGetForegroundWindow_{nullptr};
+        void* targetWindowFromPoint_{nullptr};
 
         std::mutex gestureMutex_;
         std::atomic<HWND> testWindow_{nullptr};
@@ -518,5 +675,6 @@ namespace GakuAutoTools
         std::atomic<bool> spoofLeftDown_{false};
         std::atomic<LONG> spoofScreenX_{0};
         std::atomic<LONG> spoofScreenY_{0};
+        std::atomic<HWND> spoofWindow_{nullptr};
     };
 }
